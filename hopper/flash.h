@@ -144,6 +144,9 @@ struct Flash_fwd_params : public Qkv_params {
     index_t kv_indices_q_block_stride;
     int kv_indices_max_slices;
     int kv_slice_size;
+    // Sliced attention LPT scheduling: buffer for all query tiles sorted by decreasing number of keys.
+    // If set, the persistent scheduler takes tiles in this order from a GPU work queue.
+    int * __restrict__ sliced_tile_order;
 
     // The dropout probability (probability of keeping an activation).
     float p_dropout;

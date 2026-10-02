@@ -33,6 +33,7 @@ struct TileSchedulerArguments {
     int const q_block_order_num_blocks = 0;
     int64_t q_block_order_batch_stride = 0;
     int64_t q_block_order_head_stride = 0;
+    int const* const sliced_tile_order = nullptr;  // Only used by SlicedLPTTileScheduler
 };
 
 ///////////////////////////////////////////////////////////////////////////////

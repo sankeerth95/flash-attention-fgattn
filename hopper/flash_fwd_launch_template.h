@@ -18,6 +18,7 @@
 #include "tile_scheduler.hpp"
 #include "flash_fwd_kernel_sm90.h"
 #include "flash_fwd_sliced_kernel_sm90.h"
+#include "sliced_scheduler.h"
 #include "flash_fwd_kernel_sm80.h"
 #include "mainloop_fwd_sm90_tma_gmma_ws.hpp"
 #include "mainloop_fwd_sm80.hpp"
@@ -26,9 +27,10 @@
 using namespace cute;
 
 template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element, typename ElementOut,
-          bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool IsSliced, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
+          bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool IsSliced, bool SlicedLPT, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
           bool PackGQA, bool Split, bool V_colmajor>
 void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+    static_assert(!SlicedLPT || (IsSliced && !Is_causal && !Is_local && !Varlen && !Split), "SlicedLPT is for non-causal sliced attention");
     static_assert(!(Is_causal && Is_local), "Causal and Local cannot be enabled at the same time");
     static_assert(!(AppendKV && V_colmajor), "AppendKV and V_colmajor cannot be enabled at the same time");
     static_assert(!(AppendKV && !Varlen), "AppendKV requires Varlen");
@@ -64,7 +66,9 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using SchedulerPersistent = std::conditional_t<Varlen,
         flash::VarlenDynamicPersistentTileScheduler<kBlockM, kBlockN, CollectiveMainloop::NumMmaThreads, NumProducerThreads, Split, PackGQA, Arch >= 90 /*WarpSpecialized*/, LPT, Sort, true /*Prepared*/>,
         std::conditional_t<!Is_causal && !Is_local,
-            flash::StaticPersistentTileScheduler<Split, PackGQA>,
+            std::conditional_t<SlicedLPT,
+                flash::SlicedLPTTileScheduler<CollectiveMainloop::NumMmaThreads, NumProducerThreads, Arch >= 90 /*WarpSpecialized*/>,
+                flash::StaticPersistentTileScheduler<Split, PackGQA>>,
             flash::DynamicPersistentTileScheduler<CollectiveMainloop::NumMmaThreads, NumProducerThreads, Split, PackGQA, Arch >= 90 /*WarpSpecialized*/>
         >
     >;
@@ -190,8 +194,15 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         IsSliced ? static_cast<int const*>(params.q_block_order) : nullptr,
         IsSliced ? params.num_q_blocks : 0,
         IsSliced ? params.q_block_order_batch_stride : int64_t(0),
-        IsSliced ? params.q_block_order_head_stride : int64_t(0)
+        IsSliced ? params.q_block_order_head_stride : int64_t(0),
+        SlicedLPT ? static_cast<int const*>(params.sliced_tile_order) : nullptr
     };
+
+    if constexpr (SlicedLPT) {
+        // Sort the query tiles by decreasing number of keys on the GPU; the scheduler then hands them out in this order.
+        flash::run_prepare_sliced_lpt_order<kBlockN>(params, num_blocks_m, !PackGQA ? params.h : params.h_k,
+                                                     !PackGQA ? params.h / params.h_k : 1, stream);
+    }
 
     if (Varlen && !params.skip_scheduler_metadata_computation) {
         prepare_varlen_num_blocks(params, stream, PackGQA, kBlockM, kBlockN, Arch >= 90 && params.prepare_varlen_pdl /*enable_pdl*/);
@@ -250,7 +261,13 @@ void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
                         // Only use Cluster if number of tiles along seqlen_q is even and not varlen
                         CLUSTER_SWITCH(cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
-                            run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
+                            if constexpr (IsSliced && !Is_causal && !Is_local && !Varlen && !Split) {
+                                BOOL_SWITCH(params.sliced_tile_order != nullptr, SlicedLPT, [&] {
+                                    run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, SlicedLPT, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
+                                });
+                            } else {
+                                run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, false /*SlicedLPT*/, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
+                            }
                         });
                     });
                 });

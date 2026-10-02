@@ -94,6 +94,7 @@ def _flash_attn_forward(
     arch_override: int = -1,
     kv_indices: Optional[torch.Tensor] = None,
     kv_slice_size: int = 1,
+    sliced_lpt_schedule: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     q, k, k_new, v_new = [maybe_contiguous(x) for x in (q, k, k_new, v_new)]
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
@@ -149,6 +150,7 @@ def _flash_attn_forward(
         arch_override,
         kv_indices,
         kv_slice_size,
+        sliced_lpt_schedule,
     )
 
     if out_accum is None:
@@ -201,6 +203,7 @@ def _flash_attn_forward_fake(
     arch_override: int = -1,
     kv_indices: Optional[torch.Tensor] = None,
     kv_slice_size: int = 1,
+    sliced_lpt_schedule: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.

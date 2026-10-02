@@ -788,7 +788,8 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         std::optional<Tensor> q_block_order_,  // (batch, h_k, num_q_blocks) int32 logical -> physical q-block order
         int64_t arch_override = -1,
         std::optional<Tensor> kv_indices_ = std::nullopt,  // (batch, h_k, num_q_blocks, max_num_slices) int32 key-slice indices for sliced attention
-        int64_t kv_slice_size = 1  // number of consecutive keys per slice in kv_indices
+        int64_t kv_slice_size = 1,  // number of consecutive keys per slice in kv_indices
+        bool sliced_lpt_schedule = false  // sliced attention: persistent longest-first scheduling of query tiles by kv_lengths
         ) {
 
     auto dprops = get_device_prop();
@@ -1175,6 +1176,21 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         params.num_nheads_in_l2_ptr = use_prepare_varlen && params.head_swizzle ? static_cast<int*>(tile_count_semaphore.data_ptr()) + head_swizzle_offset : nullptr;
         params.tile_count_semaphore = scheduler_needs_semaphore ? static_cast<int*>(tile_count_semaphore.data_ptr()) + tile_count_semaphore_offset : nullptr;
         params.tile_count_semaphore_offset = tile_count_semaphore_offset; // might need to zero out semaphore later
+    }
+
+    // Sliced attention LPT scheduler: [work queue counter, tile order]. Both are written on the GPU right
+    // before the attention kernel, by the kernel that sorts the tiles.
+    Tensor sliced_schedule_buffer;
+    if (sliced_lpt_schedule) {
+        STD_TORCH_CHECK(params.is_sliced && params.kv_lengths, "sliced_lpt_schedule requires sliced attention with kv_lengths");
+        STD_TORCH_CHECK(!params.q_block_order, "sliced_lpt_schedule orders the query tiles itself; don't pass q_block_order");
+        STD_TORCH_CHECK(!params.is_causal && !params.is_local && params.num_splits == 1 && !is_varlen,
+                        "sliced_lpt_schedule requires non-causal, non-varlen attention without splits");
+        // Upper bound on the scheduler's tiles (with PackGQA, tiles are over kv heads and packed query rows).
+        int const num_tiles = batch_size * num_heads * ((seqlen_q + 127) / 128 + 1);
+        sliced_schedule_buffer = torch::stable::new_empty(q, {1 + num_tiles}, torch::headeronly::ScalarType::Int);
+        params.tile_count_semaphore = static_cast<int*>(sliced_schedule_buffer.data_ptr());
+        params.sliced_tile_order = static_cast<int*>(sliced_schedule_buffer.data_ptr()) + 1;
     }
 
     if (q_v_.has_value()) {
@@ -1883,8 +1899,9 @@ void boxed_mha_fwd(
     auto arch_override = to<int64_t>(stack[36]);
     auto kv_indices = to<std::optional<Tensor>>(stack[37]);
     auto kv_slice_size = to<int64_t>(stack[38]);
+    auto sliced_lpt_schedule = to<bool>(stack[39]);
 
-    auto [out_, softmax_lse, out_accum, softmax_lse_accum] = mha_fwd(q, k, v, k_new, v_new, q_v, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale, softmax_scale, is_causal, window_size_left, window_size_right, attention_chunk, softcap, is_rotary_interleaved, scheduler_metadata, num_splits, pack_gqa, sm_margin, kv_lengths, q_block_order, arch_override, kv_indices, kv_slice_size);
+    auto [out_, softmax_lse, out_accum, softmax_lse_accum] = mha_fwd(q, k, v, k_new, v_new, q_v, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale, softmax_scale, is_causal, window_size_left, window_size_right, attention_chunk, softcap, is_rotary_interleaved, scheduler_metadata, num_splits, pack_gqa, sm_margin, kv_lengths, q_block_order, arch_override, kv_indices, kv_slice_size, sliced_lpt_schedule);
 
 
     stack[0] = from(out_);
@@ -2022,7 +2039,8 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
         "Tensor? q_block_order = None,"
         "int arch_override = -1,"
         "Tensor? kv_indices = None,"
-        "int kv_slice_size = 1) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "int kv_slice_size = 1,"
+        "bool sliced_lpt_schedule = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
