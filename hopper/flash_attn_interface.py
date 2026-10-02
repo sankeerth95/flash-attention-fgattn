@@ -92,6 +92,8 @@ def _flash_attn_forward(
     kv_lengths: Optional[torch.Tensor] = None,
     q_block_order: Optional[torch.Tensor] = None,
     arch_override: int = -1,
+    kv_indices: Optional[torch.Tensor] = None,
+    kv_slice_size: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     q, k, k_new, v_new = [maybe_contiguous(x) for x in (q, k, k_new, v_new)]
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
@@ -106,6 +108,7 @@ def _flash_attn_forward(
     seqlens_rotary = maybe_contiguous(seqlens_rotary)
     kv_lengths = maybe_contiguous(kv_lengths)
     q_block_order = maybe_contiguous(q_block_order)
+    kv_indices = maybe_contiguous(kv_indices)
     out, softmax_lse, out_accum, softmax_lse_accum = flash_attn_3_gpu.fwd(
         q,
         k,
@@ -144,6 +147,8 @@ def _flash_attn_forward(
         kv_lengths,
         q_block_order,
         arch_override,
+        kv_indices,
+        kv_slice_size,
     )
 
     if out_accum is None:
@@ -194,6 +199,8 @@ def _flash_attn_forward_fake(
     kv_lengths: Optional[torch.Tensor] = None,
     q_block_order: Optional[torch.Tensor] = None,
     arch_override: int = -1,
+    kv_indices: Optional[torch.Tensor] = None,
+    kv_slice_size: int = 1,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
@@ -422,13 +429,15 @@ def setup_context(ctx, inputs, output):
     q, k, v = inputs[:3]
     out, softmax_lse, _, _ = output
     ctx.save_for_backward(q, k, v, out, softmax_lse)
-    ctx.softmax_scale = inputs[-12]
-    ctx.causal = inputs[-11]
-    ctx.window_size = [inputs[-10], inputs[-9]]
-    ctx.attention_chunk = inputs[-8]
-    ctx.softcap = inputs[-7]
-    ctx.sm_margin = inputs[-2]
-    ctx.arch_override = inputs[-1]
+    # Positions in the _flash_attn_forward signature
+    ctx.softmax_scale = inputs[23]
+    ctx.causal = inputs[24]
+    ctx.window_size = [inputs[25], inputs[26]]
+    ctx.attention_chunk = inputs[27]
+    ctx.softcap = inputs[28]
+    ctx.sm_margin = inputs[33]
+    ctx.arch_override = inputs[36]
+    ctx.num_inputs = len(inputs)
 
 
 def _backward(ctx, dout, *grads):
@@ -456,7 +465,7 @@ def _backward(ctx, dout, *grads):
         ctx.sm_margin,
         ctx.arch_override,
     )
-    return dq, dk, dv, *((None,) * 22)
+    return dq, dk, dv, *((None,) * (ctx.num_inputs - 3))
 
 
 _flash_attn_forward.register_autograd(_backward, setup_context=setup_context)

@@ -136,6 +136,15 @@ struct Flash_fwd_params : public Qkv_params {
     index_t q_block_order_batch_stride;
     index_t q_block_order_head_stride;
 
+    // Sliced attention without paging: per query tile, indices of the key slices it attends to
+    // [batch, h_k, num_q_blocks, max_num_slices]; each slice is kv_slice_size consecutive keys.
+    int * __restrict__ kv_indices;
+    index_t kv_indices_batch_stride;
+    index_t kv_indices_head_stride;
+    index_t kv_indices_q_block_stride;
+    int kv_indices_max_slices;
+    int kv_slice_size;
+
     // The dropout probability (probability of keeping an activation).
     float p_dropout;
     // uint32_t p_dropout_in_uint;

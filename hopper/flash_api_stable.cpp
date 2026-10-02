@@ -786,7 +786,9 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         int64_t sm_margin,
         std::optional<Tensor> kv_lengths_,  // (batch, h_k, num_q_blocks) int32 per-tile KV lengths for sliced attention
         std::optional<Tensor> q_block_order_,  // (batch, h_k, num_q_blocks) int32 logical -> physical q-block order
-        int64_t arch_override = -1
+        int64_t arch_override = -1,
+        std::optional<Tensor> kv_indices_ = std::nullopt,  // (batch, h_k, num_q_blocks, max_num_slices) int32 key-slice indices for sliced attention
+        int64_t kv_slice_size = 1  // number of consecutive keys per slice in kv_indices
         ) {
 
     auto dprops = get_device_prop();
@@ -1021,9 +1023,42 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     params.page_size = page_size;
     params.num_pages = num_pages;
 
+    if (kv_indices_.has_value()) {
+        // Sliced attention: query tile m of (batch b, kv-head h) attends to the keys in the slices
+        // kv_indices[b, h, m, :], each kv_slice_size consecutive keys of the ordinary k / v.
+        auto kv_indices = kv_indices_.value();
+        STD_TORCH_CHECK(!paged_KV, "kv_indices cannot be combined with page_table");
+        STD_TORCH_CHECK(!is_varlen_q && !is_varlen_k && !kv_batch_idx_.has_value(), "kv_indices does not support varlen or kv_batch_idx");
+        STD_TORCH_CHECK(kv_lengths_.has_value(), "kv_indices requires kv_lengths (number of keys attended to by each query tile)");
+        STD_TORCH_CHECK(q_type == torch::headeronly::ScalarType::BFloat16 && head_size == 128 && head_size_v == 128 && dprops->major == 9,
+                        "Sliced attention with kv_indices is only compiled for bf16, head dim 128, on SM90");
+        STD_TORCH_CHECK(kv_slice_size >= 1, "kv_slice_size must be positive");
+        // The gather computes row addresses with a 32-bit row stride in bytes.
+        STD_TORCH_CHECK(k.stride(1) * 2 <= INT32_MAX && v.stride(1) * 2 <= INT32_MAX, "k and v row strides are too large for sliced attention");
+        STD_TORCH_CHECK(kv_indices.scalar_type() == torch::headeronly::ScalarType::Int, "kv_indices must have dtype torch.int32");
+        CHECK_DEVICE(kv_indices);
+        STD_TORCH_CHECK(kv_indices.dim() == 4, "kv_indices must have shape (batch, h_k, num_q_blocks, max_num_slices)");
+        STD_TORCH_CHECK(kv_indices.stride(-1) == 1, "kv_indices must have contiguous last dimension");
+        CHECK_SHAPE(kv_indices, batch_size_k, num_heads_k, kv_indices.size(2), kv_indices.size(3));
+        // Positions in the packed key sequence are not key positions, so positional masks don't apply.
+        STD_TORCH_CHECK(!params.is_causal && !params.is_local, "Sliced attention does not support causal or local attention");
+        // Query tiles are kBlockM rows; the sliced kernel loads K/V with cp.async, like PagedKVNonTMA.
+        int const kBlockM_sliced = std::get<0>(tile_size_fwd_sm90(128, 128, false /*is_causal*/, false /*is_local*/, 2 /*element_size*/, false /*v_colmajor*/, true /*paged_kv_non_TMA*/, params.softcap > 0.f));
+        STD_TORCH_CHECK(kv_indices.size(2) == (seqlen_q + kBlockM_sliced - 1) / kBlockM_sliced,
+                        "kv_indices.size(2) must be the number of query tiles, ceil(seqlen_q / kBlockM) with kBlockM = 128");
+        params.is_sliced = true;
+        params.kv_indices = static_cast<int*>(kv_indices.data_ptr());
+        params.kv_indices_batch_stride = kv_indices.stride(0);
+        params.kv_indices_head_stride = kv_indices.stride(1);
+        params.kv_indices_q_block_stride = kv_indices.stride(2);
+        params.kv_indices_max_slices = kv_indices.size(3);
+        params.kv_slice_size = static_cast<int>(kv_slice_size);
+        params.num_q_blocks = kv_indices.size(2);
+    }
+
     if (kv_lengths_.has_value()) {
         auto kv_lengths = kv_lengths_.value();
-        STD_TORCH_CHECK(params.is_sliced, "kv_lengths is only supported with sliced attention (4D page table)");
+        STD_TORCH_CHECK(params.is_sliced, "kv_lengths is only supported with sliced attention (kv_indices or a 4D page table)");
         STD_TORCH_CHECK(kv_lengths.scalar_type() == torch::headeronly::ScalarType::Int, "kv_lengths must have dtype torch.int32");
         CHECK_DEVICE(kv_lengths); CHECK_CONTIGUOUS(kv_lengths);
         CHECK_SHAPE(kv_lengths, batch_size_k, num_heads_k, params.num_q_blocks);
@@ -1034,7 +1069,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     }
     if (q_block_order_.has_value()) {
         auto q_block_order = q_block_order_.value();
-        STD_TORCH_CHECK(params.is_sliced, "q_block_order is only supported with sliced attention (4D page table)");
+        STD_TORCH_CHECK(params.is_sliced, "q_block_order is only supported with sliced attention (kv_indices or a 4D page table)");
         STD_TORCH_CHECK(q_block_order.scalar_type() == torch::headeronly::ScalarType::Int, "q_block_order must have dtype torch.int32");
         CHECK_DEVICE(q_block_order); CHECK_CONTIGUOUS(q_block_order);
         CHECK_SHAPE(q_block_order, batch_size_k, num_heads_k, params.num_q_blocks);
@@ -1846,8 +1881,10 @@ void boxed_mha_fwd(
     auto kv_lengths = to<std::optional<Tensor>>(stack[34]);
     auto q_block_order = to<std::optional<Tensor>>(stack[35]);
     auto arch_override = to<int64_t>(stack[36]);
+    auto kv_indices = to<std::optional<Tensor>>(stack[37]);
+    auto kv_slice_size = to<int64_t>(stack[38]);
 
-    auto [out_, softmax_lse, out_accum, softmax_lse_accum] = mha_fwd(q, k, v, k_new, v_new, q_v, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale, softmax_scale, is_causal, window_size_left, window_size_right, attention_chunk, softcap, is_rotary_interleaved, scheduler_metadata, num_splits, pack_gqa, sm_margin, kv_lengths, q_block_order, arch_override);
+    auto [out_, softmax_lse, out_accum, softmax_lse_accum] = mha_fwd(q, k, v, k_new, v_new, q_v, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale, softmax_scale, is_causal, window_size_left, window_size_right, attention_chunk, softcap, is_rotary_interleaved, scheduler_metadata, num_splits, pack_gqa, sm_margin, kv_lengths, q_block_order, arch_override, kv_indices, kv_slice_size);
 
 
     stack[0] = from(out_);
@@ -1983,7 +2020,9 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
         "int sm_margin = 0,"
         "Tensor? kv_lengths = None,"
         "Tensor? q_block_order = None,"
-        "int arch_override = -1) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "int arch_override = -1,"
+        "Tensor? kv_indices = None,"
+        "int kv_slice_size = 1) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
