@@ -14,7 +14,7 @@ namespace flash {
 
 using namespace cute;
 
-template <int kBlockN, int kHeadDim, int kHeadDimV, int NumThreads, typename Element, bool KV_Same_Iter=false, int LoadsPerRow_LB=1>
+template <int kBlockN, int kHeadDim, int kHeadDimV, int NumThreads, typename Element, bool KV_Same_Iter=false, int LoadsPerRow_LB=1, bool IsSliced=false>
 struct PagedKVManager {
     // If KV_Same_Iter=false, then we do load_page_table(0), load_K(0), load_page_table(1), load_K(1), load_V(0),
     // load_page_table(2), load_K(2), load_V(1), etc.
@@ -54,10 +54,17 @@ struct PagedKVManager {
 
     using ShapeKV = cute::Shape<int32_t, int32_t, int32_t, int32_t>;  // (seqlen, d, head, batch)
     using StrideKV = cute::Stride<int64_t, _1, int64_t, int64_t>;
-    using ShapePageTable = cute::Shape<int32_t, int32_t>;  // (batch, max_num_pages_per_seq)
-    using StridePageTable = cute::Stride<int64_t, _1>;
+    using ShapePageTable2D = cute::Shape<int32_t, int32_t>;         // (batch, max_num_pages_per_seq)
+    using StridePageTable2D = cute::Stride<int64_t, _1>;
+    using ShapePageTable4D = cute::Shape<int32_t, int32_t, int32_t, int32_t>;  // (batch, h_k, num_q_blocks, max_num_pages_per_seq)
+    using StridePageTable4D = cute::Stride<int64_t, int64_t, int64_t, _1>;
+    using ShapePageTable = std::conditional_t<IsSliced, ShapePageTable4D, ShapePageTable2D>;
+    using StridePageTable = std::conditional_t<IsSliced, StridePageTable4D, StridePageTable2D>;
 
-    using TensorPageTable = decltype(make_tensor(make_gmem_ptr(static_cast<int const*>(nullptr)), ShapePageTable{}, StridePageTable{})(int(0), _));
+    using TensorPageTable2D = decltype(make_tensor(make_gmem_ptr(static_cast<int const*>(nullptr)), ShapePageTable2D{}, StridePageTable2D{})(int(0), _));
+    using TensorPageTable4D = decltype(make_tensor(make_gmem_ptr(static_cast<int const*>(nullptr)), ShapePageTable4D{}, StridePageTable4D{})(int(0), int(0), int(0), _));
+    using TensorPageTable = std::conditional_t<IsSliced, TensorPageTable4D, TensorPageTable2D>;
+
     using TensorKV = decltype(make_tensor(make_gmem_ptr(static_cast<Element*>(nullptr)), ShapeKV{}, StrideKV{})(_, _, int(0), _));
     using GmemThrCopyKVCpAsync = decltype(GmemTiledCopyKVCpAsync{}.get_thread_slice(int(0)));
     using TensortKcK = decltype(GmemTiledCopyKVCpAsync{}.get_thread_slice(int(0)).partition_D(cute::make_identity_tensor(Shape<Int<kBlockN>, Int<kHeadDim>>{})));
@@ -100,7 +107,7 @@ struct PagedKVManager {
                    cutlass::FastDivmod const &page_size_divmod,
                    cutlass::FastDivmod const &blockN_per_page_size_divmod,
                    int const bidb, int const bidh, int const thread_idx, int const seqlen_k, int const leftpad_k,
-                   int bidb_kv_idx
+                   int bidb_kv_idx, int m_block
                    )
         : page_size_divmod(page_size_divmod)
         , blockN_per_page_size_divmod(blockN_per_page_size_divmod)
@@ -113,7 +120,12 @@ struct PagedKVManager {
         , bidb_kv_idx_prev(bidb_kv_idx)
 
     {
-        mPageTable = make_tensor(make_gmem_ptr(ptr_page_table), shape_pagetable, stride_pagetable)(bidb, _);
+        if constexpr (IsSliced) {
+            mPageTable = make_tensor(make_gmem_ptr(ptr_page_table), shape_pagetable, stride_pagetable)(bidb, bidh, m_block, _);
+        } else {
+            mPageTable = make_tensor(make_gmem_ptr(ptr_page_table), shape_pagetable, stride_pagetable)(bidb, _);
+        }
+
         mK_paged = make_tensor(make_gmem_ptr(ptr_K), shape_K, stride_K)(_, _, bidh, _);
         auto shape_V = make_shape(get<0>(shape_K), headdim_v, get<2>(shape_K), get<3>(shape_K));
         mV_paged = make_tensor(make_gmem_ptr(ptr_V), shape_V, stride_V)(_, _, bidh, _);

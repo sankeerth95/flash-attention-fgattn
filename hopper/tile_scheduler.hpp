@@ -29,6 +29,10 @@ struct TileSchedulerArguments {
     int const* const varlen_batch_idx_ptr = nullptr;
     // int const* const num_n_blocks_ptr = nullptr;
     int const* const num_nheads_in_l2_ptr = nullptr;
+    int const* const q_block_order = nullptr;
+    int const q_block_order_num_blocks = 0;
+    int64_t q_block_order_batch_stride = 0;
+    int64_t q_block_order_head_stride = 0;
 };
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -49,6 +53,10 @@ public:
         int const* const cu_seqlens;
         int const* const seqused;
         int const* const num_splits_dynamic_ptr = nullptr;
+        int const* const q_block_order = nullptr;
+        int const q_block_order_num_blocks = 0;
+        int64_t q_block_order_batch_stride = 0;
+        int64_t q_block_order_head_stride = 0;
     };
 
     static Params
@@ -59,7 +67,9 @@ public:
                 args.qhead_per_khead, args.seqlen,
                 cutlass::FastDivmod(!Split ? 1 : args.num_splits),
                 !Varlen ? nullptr : args.cu_seqlens, !Varlen ? nullptr : args.seqused,
-                args.num_splits_dynamic_ptr};
+                args.num_splits_dynamic_ptr,
+                args.q_block_order, args.q_block_order_num_blocks,
+                args.q_block_order_batch_stride, args.q_block_order_head_stride};
     }
 
     static dim3
@@ -82,7 +92,14 @@ public:
         CUTLASS_DEVICE
         cute::tuple<int32_t, int32_t, int32_t, int32_t>
         get_block_coord(Params const& params) const {
-            return {block_idx, bidh, bidb, !Split ? 0 : split_idx};
+            int const bidh_kv = !PackGQA ? bidh / params.qhead_per_khead : bidh;
+            int const block = params.q_block_order == nullptr || block_idx >= params.q_block_order_num_blocks
+                ? block_idx
+                : params.q_block_order[
+                    bidb * params.q_block_order_batch_stride
+                    + bidh_kv * params.q_block_order_head_stride
+                    + block_idx];
+            return {block, bidh, bidb, !Split ? 0 : split_idx};
         }
 
     };
@@ -137,7 +154,7 @@ public:
 
 ///////////////////////////////////////////////////////////////////////////////
 
-template<bool Split=false>
+template<bool Split=false, bool PackGQA=false>
 class StaticPersistentTileScheduler {
 
 public:
@@ -149,13 +166,21 @@ public:
         int total_blocks;
         cutlass::FastDivmod m_block_divmod, head_divmod;
         cutlass::FastDivmod nsplits_divmod;
+        int qhead_per_khead;
+        int const* const q_block_order = nullptr;
+        int const q_block_order_num_blocks = 0;
+        int64_t q_block_order_batch_stride = 0;
+        int64_t q_block_order_head_stride = 0;
     };
 
     static Params
     to_underlying_arguments(TileSchedulerArguments const& args) {
         return {args.num_blocks * args.num_head * args.num_batch * (!Split ? 1 : args.num_splits),
                 cutlass::FastDivmod(args.num_blocks), cutlass::FastDivmod(args.num_head * (!Split ? 1 : args.num_splits)),
-                cutlass::FastDivmod(!Split ? 1 : args.num_splits)};
+                cutlass::FastDivmod(!Split ? 1 : args.num_splits),
+                args.qhead_per_khead,
+                args.q_block_order, args.q_block_order_num_blocks,
+                args.q_block_order_batch_stride, args.q_block_order_head_stride};
     }
 
     static dim3
@@ -181,6 +206,13 @@ public:
             if constexpr (Split) {
                 bidh = params.nsplits_divmod.divmod(split_idx, bidh);
             }
+            int const bidh_kv = !PackGQA ? bidh / params.qhead_per_khead : bidh;
+            block = params.q_block_order == nullptr || block >= params.q_block_order_num_blocks
+                ? block
+                : params.q_block_order[
+                    bidb * params.q_block_order_batch_stride
+                    + bidh_kv * params.q_block_order_head_stride
+                    + block];
             return {block, bidh, bidb, split_idx};
         }
 
@@ -246,7 +278,12 @@ public:
         cutlass::FastDivmod const l2_minor_divmod, l2_major_divmod;
         cutlass::FastDivmod const l2_minor_residual_divmod;
         int const num_hb_quotient;
+        int qhead_per_khead;
         int* const tile_count_semaphore;
+        int const* const q_block_order = nullptr;
+        int const q_block_order_num_blocks = 0;
+        int64_t q_block_order_batch_stride = 0;
+        int64_t q_block_order_head_stride = 0;
     };
 
     static Params
@@ -271,7 +308,10 @@ public:
                 // don't divide by 0
                 cutlass::FastDivmod(num_hb_remainder > 0 ? num_hb_remainder : 1),
                 (args.num_head * args.num_batch) / swizzle,
-                args.tile_count_semaphore};
+                args.qhead_per_khead,
+                args.tile_count_semaphore,
+                args.q_block_order, args.q_block_order_num_blocks,
+                args.q_block_order_batch_stride, args.q_block_order_head_stride};
     }
 
     static dim3
@@ -308,6 +348,13 @@ public:
             }
             // Longest-processing-time-first
             block = params.m_block_divmod.divisor - 1 - block;
+            int const bidh_kv = !PackGQA ? bidh / params.qhead_per_khead : bidh;
+            block = params.q_block_order == nullptr || block >= params.q_block_order_num_blocks
+                ? block
+                : params.q_block_order[
+                    bidb * params.q_block_order_batch_stride
+                    + bidh_kv * params.q_block_order_head_stride
+                    + block];
             return {block, bidh, bidb, split_idx};
         }
 

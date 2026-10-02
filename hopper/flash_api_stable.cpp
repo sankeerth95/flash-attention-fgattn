@@ -138,7 +138,8 @@ void set_params_fprop(Flash_fwd_params &params,
                       int window_size_right,
                       int attention_chunk,
                       const float softcap=0.f,
-                      const int sm_margin=0) {
+                      const int sm_margin=0,
+                      const int arch_override=-1) {
 
     // Reset the parameters
     params = {};
@@ -268,7 +269,8 @@ void set_params_dgrad(Flash_bwd_params &params,
                       int attention_chunk,
                       const float softcap=0.f,
                       bool deterministic=false,
-                      int const sm_margin=0) {
+                      int const sm_margin=0,
+                      int const arch_override=-1) {
 
     set_params_fprop(params,
                      b, seqlen_q, seqlen_k, seqlen_q_rounded, seqlen_k_rounded, h, h_k, d, d_rounded,
@@ -284,7 +286,8 @@ void set_params_dgrad(Flash_bwd_params &params,
                      window_size_right,
                      attention_chunk,
                      softcap,
-                     sm_margin);
+                     sm_margin,
+                     arch_override);
 
     // Set the pointers and strides.
     params.do_ptr = dout.data_ptr();
@@ -339,7 +342,12 @@ void run_mha_fwd_constexpr(Flash_fwd_params &params, cudaStream_t stream) {
             if (params.d <= 96) { return run_mha_fwd_<Arch, cutlass::bfloat16_t, 96, 96, Split, PagedKVNonTMA, Has_softcap, PackGQA>(params, stream); }
             #endif
             #ifndef FLASHATTENTION_DISABLE_HDIM128
-            if (params.d <= 128) { return run_mha_fwd_<Arch, cutlass::bfloat16_t, 128, 128, Split, PagedKVNonTMA, Has_softcap, PackGQA>(params, stream); }
+            if (params.d <= 128) {
+                if (params.is_sliced) {
+                    return run_mha_fwd_<Arch, cutlass::bfloat16_t, 128, 128, Split, PagedKVNonTMA, Has_softcap, PackGQA, true>(params, stream);
+                }
+                return run_mha_fwd_<Arch, cutlass::bfloat16_t, 128, 128, Split, PagedKVNonTMA, Has_softcap, PackGQA, false>(params, stream);
+            }
             #endif
             #ifndef FLASHATTENTION_DISABLE_HDIM192
             if (params.d <= 192) {
@@ -478,7 +486,9 @@ void run_mha_fwd_combine(Flash_fwd_params &params, cudaStream_t stream, bool ena
 }
 
 inline bool get_pagedkv_tma(Flash_fwd_params const& params) {
-    if (params.arch < 90 || !params.page_table || params.leftpad_k || params.knew_ptr) { return false; }
+    // sankeerth: ideally there should be an additional check here: params.is_sliced. but I think I will thinkabout the architecture once I hve a few things pinned down
+    bool issliced = true;
+    if (params.arch < 90 || !params.page_table || params.leftpad_k || params.knew_ptr || issliced) { return false; }
     // This needs to match the kernel configs
     auto kBlockMN_kernel_args_sm90 = tile_size_fwd_sm90(params.d_rounded, params.dv_rounded, params.is_causal, params.is_local, params.is_e4m3 ? 1 : 2 /*element_size*/, false /*v_colmajor*/, false /*paged_kv_non_TMA*/, params.softcap > 0.f);
     int const kBlockM = std::get<0>(kBlockMN_kernel_args_sm90);
@@ -773,7 +783,10 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         std::optional<Tensor> scheduler_metadata_,  // (b + 1)
         int64_t num_splits,
         std::optional<bool> pack_gqa_,
-        int64_t sm_margin
+        int64_t sm_margin,
+        std::optional<Tensor> kv_lengths_,  // (batch, h_k, num_q_blocks) int32 per-tile KV lengths for sliced attention
+        std::optional<Tensor> q_block_order_,  // (batch, h_k, num_q_blocks) int32 logical -> physical q-block order
+        int64_t arch_override = -1
         ) {
 
     auto dprops = get_device_prop();
@@ -830,7 +843,7 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     int num_heads = q.size(-2);
     int const head_size = q.size(-1);
     int const head_size_v = v.size(-1);
-    int const max_num_pages_per_seq = !paged_KV ? 0 : page_table.size(1);
+    int const max_num_pages_per_seq = !paged_KV ? 0 : page_table.size(-1);  // last dim for both 2D and 4D page tables
     int const num_pages = !paged_KV ? 0 : k.size(0);
     int const page_size = !paged_KV ? 1 : k.size(1);
     int const seqlen_k = !is_varlen_k ? (!paged_KV ? k.size(1) : max_num_pages_per_seq * page_size) : max_seqlen_k_.value();
@@ -890,7 +903,12 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     } else {
         CHECK_SHAPE(k, num_pages, page_size, num_heads_k, head_size);
         CHECK_SHAPE(v, num_pages, page_size, num_heads_k, head_size_v);
-        CHECK_SHAPE(page_table, batch_size_k, max_num_pages_per_seq);
+        if (page_table.dim() == 4) {
+            // sankeerth: I'm setting this to num_heads_k for now. the 3rd parameter is dynamic. 
+            CHECK_SHAPE(page_table, batch_size_k, num_heads_k, page_table.size(2), max_num_pages_per_seq);
+        } else {
+            CHECK_SHAPE(page_table, batch_size_k, max_num_pages_per_seq);
+        }
     }
 
     if (seqused_q_.has_value()){
@@ -977,7 +995,8 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
                      window_size_right,
                      attention_chunk,
                      softcap,
-                     sm_margin);
+                     sm_margin,
+                     static_cast<int>(arch_override));
     params.total_q = total_q;
     params.total_k = total_k;
     params.b_k = batch_size_k;
@@ -989,9 +1008,40 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
     if (paged_KV) {
         params.page_table = static_cast<int*>(page_table.data_ptr());
         params.page_table_batch_stride = page_table.stride(0);
+        params.is_sliced = (page_table.dim() == 4);
+        if (page_table.dim() == 4) {
+            // 4D page table: (batch, h_k, num_q_blocks, max_num_pages_per_seq)
+            // num_q_blocks should equal ceil_div(seqlen_q, kBlockM) — verified by the user creating the table correctly.
+            // The right place to validate is after set_params_fprop where d_rounded is set and kBlockM can be computed.
+            params.page_table_hk_stride = page_table.stride(1);
+            params.page_table_num_q_blocks_stride = page_table.stride(2);
+            params.num_q_blocks = page_table.size(2);
+        }
     }
     params.page_size = page_size;
     params.num_pages = num_pages;
+
+    if (kv_lengths_.has_value()) {
+        auto kv_lengths = kv_lengths_.value();
+        STD_TORCH_CHECK(params.is_sliced, "kv_lengths is only supported with sliced attention (4D page table)");
+        STD_TORCH_CHECK(kv_lengths.scalar_type() == torch::headeronly::ScalarType::Int, "kv_lengths must have dtype torch.int32");
+        CHECK_DEVICE(kv_lengths); CHECK_CONTIGUOUS(kv_lengths);
+        CHECK_SHAPE(kv_lengths, batch_size_k, num_heads_k, params.num_q_blocks);
+        params.kv_lengths = static_cast<int*>(kv_lengths.data_ptr());
+        params.kv_lengths_batch_stride = kv_lengths.stride(0);
+        params.kv_lengths_head_stride = kv_lengths.stride(1);
+        // stride(2) == 1 (num_q_blocks dim is contiguous, enforced by CHECK_CONTIGUOUS)
+    }
+    if (q_block_order_.has_value()) {
+        auto q_block_order = q_block_order_.value();
+        STD_TORCH_CHECK(params.is_sliced, "q_block_order is only supported with sliced attention (4D page table)");
+        STD_TORCH_CHECK(q_block_order.scalar_type() == torch::headeronly::ScalarType::Int, "q_block_order must have dtype torch.int32");
+        CHECK_DEVICE(q_block_order); CHECK_CONTIGUOUS(q_block_order);
+        CHECK_SHAPE(q_block_order, batch_size_k, num_heads_k, params.num_q_blocks);
+        params.q_block_order = static_cast<int*>(q_block_order.data_ptr());
+        params.q_block_order_batch_stride = q_block_order.stride(0);
+        params.q_block_order_head_stride = q_block_order.stride(1);
+    }
 
     if (k_new_.has_value()) {  // This needs to be set before get_pagedkv_tma
         Tensor k_new, v_new;
@@ -1357,7 +1407,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
     int64_t window_size_right,
     double softcap,
     bool deterministic,
-    int64_t sm_margin
+    int64_t sm_margin,
+    int64_t arch_override = -1
 ) {
 
     #ifdef FLASHATTENTION_DISABLE_BACKWARD
@@ -1598,7 +1649,8 @@ std::tuple<Tensor, Tensor, Tensor, Tensor, Tensor> mha_bwd(
                      0,  // attention_chunk
                      softcap,
                      deterministic,
-                     sm_margin);
+                     sm_margin,
+                     static_cast<int>(arch_override));
     params.total_q = total_q;
     params.total_k = total_k;
     params.softmax_lse_log2_ptr = softmax_lse_log2.data_ptr();
@@ -1791,8 +1843,11 @@ void boxed_mha_fwd(
     auto num_splits = to<int64_t>(stack[31]);
     auto pack_gqa = to<std::optional<bool>>(stack[32]);
     auto sm_margin = to<int64_t>(stack[33]);
+    auto kv_lengths = to<std::optional<Tensor>>(stack[34]);
+    auto q_block_order = to<std::optional<Tensor>>(stack[35]);
+    auto arch_override = to<int64_t>(stack[36]);
 
-    auto [out_, softmax_lse, out_accum, softmax_lse_accum] = mha_fwd(q, k, v, k_new, v_new, q_v, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale, softmax_scale, is_causal, window_size_left, window_size_right, attention_chunk, softcap, is_rotary_interleaved, scheduler_metadata, num_splits, pack_gqa, sm_margin);
+    auto [out_, softmax_lse, out_accum, softmax_lse_accum] = mha_fwd(q, k, v, k_new, v_new, q_v, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale, softmax_scale, is_causal, window_size_left, window_size_right, attention_chunk, softcap, is_rotary_interleaved, scheduler_metadata, num_splits, pack_gqa, sm_margin, kv_lengths, q_block_order, arch_override);
 
 
     stack[0] = from(out_);
@@ -1828,8 +1883,9 @@ void boxed_mha_bwd(
     auto softcap = to<double>(stack[19]);
     auto deterministic = to<bool>(stack[20]);
     auto sm_margin = to<int64_t>(stack[21]);
+    auto arch_override = to<int64_t>(stack[22]);
 
-    auto [softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum] = mha_bwd(dout, q, k, v, out, softmax_lse, dq, dk, dv, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, softmax_scale, is_causal, window_size_left, window_size_right, softcap, deterministic, sm_margin);
+    auto [softmax_d, softmax_lse_log2, dq_accum, dk_accum, dv_accum] = mha_bwd(dout, q, k, v, out, softmax_lse, dq, dk, dv, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, softmax_scale, is_causal, window_size_left, window_size_right, softcap, deterministic, sm_margin, arch_override);
 
     stack[0] = from(softmax_d);
     stack[1] = from(softmax_lse_log2);
@@ -1924,7 +1980,10 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
         "Tensor? scheduler_metadata = None,"
         "int num_splits = 0,"
         "bool? pack_gqa = None,"
-        "int sm_margin = 0) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "int sm_margin = 0,"
+        "Tensor? kv_lengths = None,"
+        "Tensor? q_block_order = None,"
+        "int arch_override = -1) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"
@@ -1947,7 +2006,8 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
         "int window_size_right = -1,"
         "float softcap = 0.0,"
         "bool deterministic = False,"
-        "int sm_margin = 0) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
+        "int sm_margin = 0,"
+        "int arch_override = -1) -> (Tensor, Tensor, Tensor, Tensor, Tensor)");
     m.def("fwd_combine("
         "Tensor out_partial,"
         "Tensor lse_partial,"

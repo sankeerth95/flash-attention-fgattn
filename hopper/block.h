@@ -6,17 +6,20 @@
 
 namespace flash {
 
-template <class SeqlenInfo_t, int kBlockM, int kBlockN, bool Is_causal, bool Is_local, bool PackGQA=false, bool Split=false>
+template <class SeqlenInfo_t, int kBlockM, int kBlockN, bool Is_causal, bool Is_local, bool PackGQA=false, bool Split=false, bool Is_sliced=false>
 struct BlockMN {
 
     static
     CUTLASS_DEVICE
     cute::tuple<int, int> get_n_block_min_max(
             SeqlenInfo_t const& seqlen_info,
-            int const m_block, int const bidb, int const split_idx, int const num_splits,
+            int const m_block, int const bidb, int const bidh, int const split_idx, int const num_splits,
             int const window_size_left, int const window_size_right,
             cutlass::FastDivmod const& attention_chunk_divmod,
-            cutlass::FastDivmod const& qhead_per_khead_divmod) {
+            cutlass::FastDivmod const& qhead_per_khead_divmod,
+            int const* ptr_kv_lengths = nullptr,
+            int64_t kv_lengths_batch_stride = 0,
+            int64_t kv_lengths_head_stride = 0) {
 
         int const seqlen_k = seqlen_info.seqlen_k;
         int const seqlen_q = seqlen_info.seqlen_q;
@@ -54,6 +57,16 @@ struct BlockMN {
             n_block_max = std::min(n_block_min + num_n_blocks_per_split, n_block_max);
             // if (threadIdx.x == 128) { printf("Inside, bid.x = %d, bid.y = %d, bid.z = %d, split_idx = %d, num_splits_dynamic = %d, num_splits_actual = %d, num_n_blocks_per_split = %d, n_block_min: %d, n_block_max: %d\n", blockIdx.x, blockIdx.y, blockIdx.z, split_idx, num_splits_dynamic, num_splits_actual, num_n_blocks_per_split, n_block_min, n_block_max); }
         }
+        if constexpr (Is_sliced) {
+            // Use per-tile KV length from kv_lengths[bidb, bidh_kv, m_block] if provided,
+            // otherwise fall back to the full seqlen_k.
+            int const bidh_kv = !PackGQA ? qhead_per_khead_divmod.divide(bidh) : bidh;
+            int const kv_len = ptr_kv_lengths != nullptr
+                ? ptr_kv_lengths[bidb * kv_lengths_batch_stride + bidh_kv * kv_lengths_head_stride + m_block]
+                : seqlen_info.seqlen_k;
+            n_block_min = 0;
+            n_block_max = cute::ceil_div(kv_len, kBlockN);
+        }
         // if (threadIdx.x == 128) { printf("After split, inside, bid.y = %d, bid.z = %d, split_idx = %d, n_block_min: %d, n_block_max: %d\n", blockIdx.y, blockIdx.z, split_idx, n_block_min, n_block_max); }
         return {n_block_min, n_block_max};
     }
@@ -62,14 +75,18 @@ struct BlockMN {
     CUTLASS_DEVICE
     cute::tuple<int, int> get_n_block_k_new_min_max(
             SeqlenInfo_t const& seqlen_info,
-            int const m_block, int const bidb, int const split_idx, int const num_splits,
+            int const m_block, int const bidb, int const bidh, int const split_idx, int const num_splits,
             int const window_size_left, int const window_size_right,
             cutlass::FastDivmod const& attention_chunk_divmod,
-            cutlass::FastDivmod const& qhead_per_khead_divmod) {
+            cutlass::FastDivmod const& qhead_per_khead_divmod,
+            int const* ptr_kv_lengths = nullptr,
+            int64_t kv_lengths_batch_stride = 0,
+            int64_t kv_lengths_head_stride = 0) {
 
         auto [n_block_min, n_block_max] = get_n_block_min_max(
-            seqlen_info, m_block, bidb, split_idx, num_splits,
-            window_size_left, window_size_right, attention_chunk_divmod, qhead_per_khead_divmod);
+            seqlen_info, m_block, bidb, bidh, split_idx, num_splits,
+            window_size_left, window_size_right, attention_chunk_divmod, qhead_per_khead_divmod,
+            ptr_kv_lengths, kv_lengths_batch_stride, kv_lengths_head_stride);
         int const idx_k_new_min = std::max(n_block_min * kBlockN - seqlen_info.seqlen_k_og, 0);
         int const idx_k_new_max = std::min(n_block_max * kBlockN - seqlen_info.seqlen_k_og, seqlen_info.seqlen_k_new);
         int const n_block_new_min = idx_k_new_min / kBlockN;

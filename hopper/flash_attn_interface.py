@@ -89,6 +89,9 @@ def _flash_attn_forward(
     num_splits: int = 1,
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
+    kv_lengths: Optional[torch.Tensor] = None,
+    q_block_order: Optional[torch.Tensor] = None,
+    arch_override: int = -1,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     q, k, k_new, v_new = [maybe_contiguous(x) for x in (q, k, k_new, v_new)]
     v = v.contiguous() if v.stride(-1) != 1 and v.stride(-3) != 1 else v
@@ -101,6 +104,8 @@ def _flash_attn_forward(
     ]
     rotary_cos, rotary_sin = [maybe_contiguous(x) for x in (rotary_cos, rotary_sin)]
     seqlens_rotary = maybe_contiguous(seqlens_rotary)
+    kv_lengths = maybe_contiguous(kv_lengths)
+    q_block_order = maybe_contiguous(q_block_order)
     out, softmax_lse, out_accum, softmax_lse_accum = flash_attn_3_gpu.fwd(
         q,
         k,
@@ -136,6 +141,9 @@ def _flash_attn_forward(
         num_splits,
         pack_gqa,
         sm_margin,
+        kv_lengths,
+        q_block_order,
+        arch_override,
     )
 
     if out_accum is None:
@@ -183,6 +191,9 @@ def _flash_attn_forward_fake(
     num_splits: int = 1,
     pack_gqa: Optional[bool] = None,
     sm_margin: int = 0,
+    kv_lengths: Optional[torch.Tensor] = None,
+    q_block_order: Optional[torch.Tensor] = None,
+    arch_override: int = -1,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Symbolic fake implementation of flash attention forward.
@@ -276,6 +287,7 @@ def _flash_attn_backward(
     softcap: float = 0.0,
     deterministic: bool = False,
     sm_margin: int = 0,
+    arch_override: int = -1,
 ) -> torch.Tensor:
     # dq, dk, dv are allocated by us so they should already be contiguous
     dout, q, k, v, out = [maybe_contiguous(x) for x in (dout, q, k, v, out)]
@@ -302,6 +314,7 @@ def _flash_attn_backward(
         softcap,
         deterministic,
         sm_margin,
+        arch_override,
     )
     return softmax_d
 
@@ -330,6 +343,7 @@ def _flash_attn_backward_fake(
     softcap: float = 0.0,
     deterministic: bool = False,
     sm_margin: int = 0,
+    arch_override: int = -1,
 ) -> torch.Tensor:
 
     is_varlen_q = cu_seqlens_q is not None
@@ -408,12 +422,13 @@ def setup_context(ctx, inputs, output):
     q, k, v = inputs[:3]
     out, softmax_lse, _, _ = output
     ctx.save_for_backward(q, k, v, out, softmax_lse)
-    ctx.softmax_scale = inputs[-11]
-    ctx.causal = inputs[-10]
-    ctx.window_size = [inputs[-9], inputs[-8]]
-    ctx.attention_chunk = inputs[-7]
-    ctx.softcap = inputs[-6]
-    ctx.sm_margin = inputs[-1]
+    ctx.softmax_scale = inputs[-12]
+    ctx.causal = inputs[-11]
+    ctx.window_size = [inputs[-10], inputs[-9]]
+    ctx.attention_chunk = inputs[-8]
+    ctx.softcap = inputs[-7]
+    ctx.sm_margin = inputs[-2]
+    ctx.arch_override = inputs[-1]
 
 
 def _backward(ctx, dout, *grads):
@@ -439,8 +454,9 @@ def _backward(ctx, dout, *grads):
         ctx.softcap,
         False, # deterministic
         ctx.sm_margin,
+        ctx.arch_override,
     )
-    return dq, dk, dv, *((None,) * 21)
+    return dq, dk, dv, *((None,) * 22)
 
 
 _flash_attn_forward.register_autograd(_backward, setup_context=setup_context)
@@ -461,6 +477,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
         deterministic=False,
         num_heads_q=None,
         sm_margin=0,
+        arch_override=-1,
         return_softmax=False,
     ):
         if softmax_scale is None:
@@ -494,6 +511,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             attention_chunk=attention_chunk,
             softcap=softcap,
             sm_margin=sm_margin,
+            arch_override=arch_override,
         )
         # ctx.save_for_backward(q, k, v, out_padded, softmax_lse)
         ctx.save_for_backward(q, k, v, out, softmax_lse)
@@ -505,6 +523,7 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
         ctx.deterministic = deterministic
         ctx.ndim = qkv.dim()
         ctx.sm_margin = sm_margin
+        ctx.arch_override = arch_override
         return (out, softmax_lse) if return_softmax else out
 
     @staticmethod
@@ -541,9 +560,10 @@ class FlashAttnQKVPackedFunc(torch.autograd.Function):
             ctx.softcap,
             ctx.deterministic,
             ctx.sm_margin,
+            ctx.arch_override,
         )
         dqkv = dqkv[..., : dout.shape[-1]]  # We could have padded the head dimension
-        return dqkv, None, None, None, None, None, None, None, None, None, None, None, None
+        return dqkv, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 class FlashAttnFunc(torch.autograd.Function):
@@ -565,6 +585,7 @@ class FlashAttnFunc(torch.autograd.Function):
         pack_gqa=None,
         deterministic=False,
         sm_margin=0,
+        arch_override=-1,
         return_softmax=False,
     ):
         if softmax_scale is None:
@@ -592,6 +613,7 @@ class FlashAttnFunc(torch.autograd.Function):
             num_splits=num_splits,
             pack_gqa=pack_gqa,
             sm_margin=sm_margin,
+            arch_override=arch_override,
         )
         # ctx.save_for_backward(q, k, v, out_padded, softmax_lse)
         ctx.save_for_backward(q, k, v, out, softmax_lse)
@@ -602,6 +624,7 @@ class FlashAttnFunc(torch.autograd.Function):
         ctx.softcap = softcap
         ctx.deterministic = deterministic
         ctx.sm_margin = sm_margin
+        ctx.arch_override = arch_override
         return (out, softmax_lse) if return_softmax else out
 
     @staticmethod
@@ -629,11 +652,12 @@ class FlashAttnFunc(torch.autograd.Function):
             ctx.softcap,
             ctx.deterministic,
             ctx.sm_margin,
+            ctx.arch_override,
         )
         dq = dq[..., : q.shape[-1]]  # We could have padded the head dimension
         dk = dk[..., : k.shape[-1]]
         dv = dv[..., : v.shape[-1]]
-        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 class FlashAttnVarlenFunc(torch.autograd.Function):
@@ -661,6 +685,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         pack_gqa=None,
         deterministic=False,
         sm_margin=0,
+        arch_override=-1,
         return_softmax=False,
     ):
         if softmax_scale is None:
@@ -692,6 +717,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             num_splits=num_splits,
             pack_gqa=pack_gqa,
             sm_margin=sm_margin,
+            arch_override=arch_override,
         )
         # ctx.save_for_backward(q, k, v, out_padded, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
         ctx.save_for_backward(q, k, v, out, softmax_lse, cu_seqlens_q, cu_seqlens_k, seqused_q, seqused_k)
@@ -704,6 +730,7 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
         ctx.softcap = softcap
         ctx.deterministic = deterministic
         ctx.sm_margin = sm_margin
+        ctx.arch_override = arch_override
         return (out, softmax_lse) if return_softmax else out
 
     @staticmethod
@@ -734,11 +761,12 @@ class FlashAttnVarlenFunc(torch.autograd.Function):
             ctx.softcap,
             ctx.deterministic,
             ctx.sm_margin,
+            ctx.arch_override,
         )
         dq = dq[..., : q.shape[-1]]  # We could have padded the head dimension
         dk = dk[..., : k.shape[-1]]
         dv = dv[..., : v.shape[-1]]
-        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
+        return dq, dk, dv, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None
 
 
 def flash_attn_qkvpacked_func(
@@ -752,6 +780,7 @@ def flash_attn_qkvpacked_func(
     deterministic=False,
     num_heads_q=None,
     sm_margin=0,
+    arch_override=-1,
     return_attn_probs=False,
 ):
     """dropout_p should be set to 0.0 during evaluation
@@ -799,6 +828,7 @@ def flash_attn_qkvpacked_func(
         deterministic,
         num_heads_q,
         sm_margin,
+        arch_override,
         return_attn_probs,
     )
 
@@ -818,6 +848,7 @@ def flash_attn_func(
     pack_gqa=None,
     deterministic=False,
     sm_margin=0,
+    arch_override=-1,
     return_attn_probs=False,
 ):
     """dropout_p should be set to 0.0 during evaluation
@@ -880,6 +911,7 @@ def flash_attn_func(
         pack_gqa,
         deterministic,
         sm_margin,
+        arch_override,
         return_attn_probs,
     )
 
@@ -905,6 +937,7 @@ def flash_attn_varlen_func(
     pack_gqa=None,
     deterministic=False,
     sm_margin=0,
+    arch_override=-1,
     return_attn_probs=False,
 ):
     return FlashAttnVarlenFunc.apply(
@@ -928,6 +961,7 @@ def flash_attn_varlen_func(
         pack_gqa,
         deterministic,
         sm_margin,
+        arch_override,
         return_attn_probs,
     )
 
@@ -966,6 +1000,7 @@ def flash_attn_with_kvcache(
     num_splits=0,    # Can be tuned for speed
     pack_gqa=None,   # Can be tuned for speed
     sm_margin=0,     # Can be tuned if some SMs are used for communication
+    arch_override=-1,
     return_softmax_lse=False,
 ):
     """
@@ -1095,6 +1130,7 @@ def flash_attn_with_kvcache(
         num_splits=num_splits,
         pack_gqa=pack_gqa,
         sm_margin=sm_margin,
+        arch_override=arch_override,
     )
     # return (out, softmax_lse) if return_softmax_lse else out
     return (out, softmax_lse, *rest) if return_softmax_lse else out

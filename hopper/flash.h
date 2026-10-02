@@ -120,9 +120,21 @@ struct Flash_fwd_params : public Qkv_params {
     // Paged KV cache
     int * __restrict__ page_table;
     index_t page_table_batch_stride;
+    index_t page_table_hk_stride;
+    index_t page_table_num_q_blocks_stride;
+    int num_q_blocks;
     int page_size;
     int num_pages;
     bool pagedkv_tma;
+    bool is_sliced;
+
+    // Per-tile variable KV lengths for sliced attention [batch, h_k, num_q_blocks]
+    int * __restrict__ kv_lengths;
+    index_t kv_lengths_batch_stride;
+    index_t kv_lengths_head_stride;
+    int * __restrict__ q_block_order;
+    index_t q_block_order_batch_stride;
+    index_t q_block_order_head_stride;
 
     // The dropout probability (probability of keeping an activation).
     float p_dropout;
@@ -215,7 +227,7 @@ struct Flash_bwd_params : public Flash_fwd_params {
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA>
+template <int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool IsSliced=false>
 void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream);
 void prepare_varlen_num_blocks(Flash_fwd_params &params, cudaStream_t stream, bool packgqa, int blockM, int blockN, bool enable_pdl);
 template <int Arch, typename T, int kHeadDim, bool Has_softcap>
