@@ -789,7 +789,8 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         int64_t arch_override = -1,
         std::optional<Tensor> kv_indices_ = std::nullopt,  // (batch, h_k, num_q_blocks, max_num_slices) int32 key-slice indices for sliced attention
         int64_t kv_slice_size = 1,  // number of consecutive keys per slice in kv_indices
-        bool sliced_lpt_schedule = false  // sliced attention: persistent longest-first scheduling of query tiles by kv_lengths
+        bool sliced_lpt_schedule = false,  // sliced attention: persistent longest-first scheduling of query tiles by kv_lengths
+        std::optional<Tensor> kv_mask_ = std::nullopt  // (batch, h_k, num_q_blocks, num_slices) uint8/bool slice bitmask, instead of kv_indices
         ) {
 
     auto dprops = get_device_prop();
@@ -1055,6 +1056,36 @@ mha_fwd(Tensor q,   // (b, s_q, h, d) or (total_q, h, d) if there is cu_seqlens_
         params.kv_indices_max_slices = kv_indices.size(3);
         params.kv_slice_size = static_cast<int>(kv_slice_size);
         params.num_q_blocks = kv_indices.size(2);
+    }
+
+    if (kv_mask_.has_value()) {
+        // Sliced attention from the slice bitmask: query tile m of (batch b, kv-head h) attends to the slices s with
+        // kv_mask[b, h, m, s] != 0, each kv_slice_size consecutive keys of the ordinary k / v. The kernel converts
+        // the bitmask to slice indices itself; kv_lengths is optional (counted from the mask if absent).
+        auto kv_mask = kv_mask_.value();
+        STD_TORCH_CHECK(!kv_indices_.has_value(), "Pass either kv_mask or kv_indices, not both");
+        STD_TORCH_CHECK(!paged_KV, "kv_mask cannot be combined with page_table");
+        STD_TORCH_CHECK(!is_varlen_q && !is_varlen_k && !kv_batch_idx_.has_value(), "kv_mask does not support varlen or kv_batch_idx");
+        STD_TORCH_CHECK(q_type == torch::headeronly::ScalarType::BFloat16 && head_size == 128 && head_size_v == 128 && dprops->major == 9,
+                        "Sliced attention with kv_mask is only compiled for bf16, head dim 128, on SM90");
+        STD_TORCH_CHECK(kv_slice_size >= 1, "kv_slice_size must be positive");
+        STD_TORCH_CHECK(k.stride(1) * 2 <= INT32_MAX && v.stride(1) * 2 <= INT32_MAX, "k and v row strides are too large for sliced attention");
+        STD_TORCH_CHECK(kv_mask.scalar_type() == torch::headeronly::ScalarType::Byte || kv_mask.scalar_type() == torch::headeronly::ScalarType::Bool,
+                        "kv_mask must have dtype torch.uint8 or torch.bool (values 0 or 1)");
+        CHECK_DEVICE(kv_mask);
+        STD_TORCH_CHECK(kv_mask.dim() == 4, "kv_mask must have shape (batch, h_k, num_q_blocks, num_slices)");
+        STD_TORCH_CHECK(kv_mask.stride(-1) == 1, "kv_mask must have contiguous last dimension");
+        STD_TORCH_CHECK(!params.is_causal && !params.is_local, "Sliced attention does not support causal or local attention");
+        int const kBlockM_sliced = std::get<0>(tile_size_fwd_sm90(128, 128, false /*is_causal*/, false /*is_local*/, 2 /*element_size*/, false /*v_colmajor*/, true /*paged_kv_non_TMA*/, params.softcap > 0.f));
+        CHECK_SHAPE(kv_mask, batch_size_k, num_heads_k, (seqlen_q + kBlockM_sliced - 1) / kBlockM_sliced, (seqlen_k + int(kv_slice_size) - 1) / int(kv_slice_size));
+        params.is_sliced = true;
+        params.kv_mask = static_cast<uint8_t*>(kv_mask.data_ptr());
+        params.kv_mask_batch_stride = kv_mask.stride(0);
+        params.kv_mask_head_stride = kv_mask.stride(1);
+        params.kv_mask_q_block_stride = kv_mask.stride(2);
+        params.kv_mask_num_slices = kv_mask.size(3);
+        params.kv_slice_size = static_cast<int>(kv_slice_size);
+        params.num_q_blocks = kv_mask.size(2);
     }
 
     if (kv_lengths_.has_value()) {
@@ -1900,8 +1931,9 @@ void boxed_mha_fwd(
     auto kv_indices = to<std::optional<Tensor>>(stack[37]);
     auto kv_slice_size = to<int64_t>(stack[38]);
     auto sliced_lpt_schedule = to<bool>(stack[39]);
+    auto kv_mask = to<std::optional<Tensor>>(stack[40]);
 
-    auto [out_, softmax_lse, out_accum, softmax_lse_accum] = mha_fwd(q, k, v, k_new, v_new, q_v, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale, softmax_scale, is_causal, window_size_left, window_size_right, attention_chunk, softcap, is_rotary_interleaved, scheduler_metadata, num_splits, pack_gqa, sm_margin, kv_lengths, q_block_order, arch_override, kv_indices, kv_slice_size, sliced_lpt_schedule);
+    auto [out_, softmax_lse, out_accum, softmax_lse_accum] = mha_fwd(q, k, v, k_new, v_new, q_v, out, cu_seqlens_q, cu_seqlens_k, cu_seqlens_k_new, seqused_q, seqused_k, max_seqlen_q, max_seqlen_k, page_table, kv_batch_idx, leftpad_k, rotary_cos, rotary_sin, seqlens_rotary, q_descale, k_descale, v_descale, softmax_scale, is_causal, window_size_left, window_size_right, attention_chunk, softcap, is_rotary_interleaved, scheduler_metadata, num_splits, pack_gqa, sm_margin, kv_lengths, q_block_order, arch_override, kv_indices, kv_slice_size, sliced_lpt_schedule, kv_mask);
 
 
     stack[0] = from(out_);
@@ -2040,7 +2072,8 @@ STABLE_TORCH_LIBRARY(flash_attn_3, m) {
         "int arch_override = -1,"
         "Tensor? kv_indices = None,"
         "int kv_slice_size = 1,"
-        "bool sliced_lpt_schedule = False) -> (Tensor(out!), Tensor, Tensor, Tensor)");
+        "bool sliced_lpt_schedule = False,"
+        "Tensor? kv_mask = None) -> (Tensor(out!), Tensor, Tensor, Tensor)");
     m.def("bwd("
         "Tensor dout,"
         "Tensor q,"

@@ -31,7 +31,8 @@ using namespace cute;
 
 template <int Stages, class ClusterShape_, class TileShape_MNK_, int kHeadDimV, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool PagedKVNonTMA_, bool AppendKV_, bool HasQv_,
-        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, bool Is_sliced_=false>
+        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, bool Is_sliced_=false,
+        bool SlicedMask_=false>
 struct CollectiveMainloopFwdSm90 {
 
     static constexpr int kStages = Stages;
@@ -59,6 +60,10 @@ struct CollectiveMainloopFwdSm90 {
     // Is_sliced without PagedKVNonTMA; Is_sliced with PagedKVNonTMA is the paged-KV formulation.
     static constexpr bool SlicedGather = Is_sliced_ && !PagedKVNonTMA_;
     static constexpr bool Use_TMA_KV = !PagedKVNonTMA && !SlicedGather;
+    // SlicedGather taking the slices of each query tile from a slice bitmask instead of kv_indices, converted on
+    // the fly (sliced_kv_gather.h). The bitmask is passed in the kv_indices fields (ptr, shape, stride in bytes).
+    static constexpr bool SlicedMask = SlicedMask_;
+    static_assert(!SlicedMask || SlicedGather);
     static_assert(Use_TMA_KV || CUTE_STATIC_V(size(ClusterShape{})) == 1, "If not using TMA for KV, ClusterShape must be 1");
     static_assert(Use_TMA_KV || !V_colmajor, "If not using TMA for KV, V_colmajor is not supported");
     static constexpr bool SameHeadDim = get<2>(TileShape_MNK{}) == kHeadDimV;
@@ -413,7 +418,8 @@ struct CollectiveMainloopFwdSm90 {
         int const* const ptr_q_block_order = nullptr;
         int64_t q_block_order_batch_stride = 0;
         int64_t q_block_order_head_stride = 0;
-        // Sliced attention gather: slice indices [batch, h_k, num_q_blocks, max_num_slices] into the key sequence
+        // Sliced attention gather: slice indices [batch, h_k, num_q_blocks, max_num_slices] into the key sequence,
+        // or if SlicedMask, the slice bitmask [batch, h_k, num_q_blocks, num_slices] (uint8, strides in bytes)
         int const* const ptr_kv_indices = nullptr;
         ShapeKVIndices const shape_kv_indices = {};
         StrideKVIndices const stride_kv_indices = {};
@@ -730,9 +736,17 @@ struct CollectiveMainloopFwdSm90 {
 
         using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/, 1 /*LoadsPerRow_LB*/, Is_sliced_>;
         using SlicedKVGather_t = SlicedKVGather<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/>;
+        using SlicedKVGatherFromMask_t = SlicedKVGatherFromMask<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/>;
         // With SlicedGather this is the gather loader, otherwise the paged-KV manager (which also serves the TMA path).
         auto kv_loader = [&] {
-            if constexpr (SlicedGather) {
+            if constexpr (SlicedMask) {
+                return SlicedKVGatherFromMask_t(
+                    reinterpret_cast<uint8_t const*>(params.ptr_kv_indices), params.shape_kv_indices, params.stride_kv_indices,
+                    params.ptr_K, params.shape_K, params.stride_K,
+                    params.ptr_V, params.headdim_v, params.stride_V,
+                    params.kv_slice_size_divmod,
+                    bidb_kv, bidh_kv, m_block, thread_idx, seqlen_info.seqlen_k);
+            } else if constexpr (SlicedGather) {
                 return SlicedKVGather_t(
                     params.ptr_kv_indices, params.shape_kv_indices, params.stride_kv_indices,
                     params.ptr_K, params.shape_K, params.stride_K,

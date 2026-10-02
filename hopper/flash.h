@@ -144,6 +144,13 @@ struct Flash_fwd_params : public Qkv_params {
     index_t kv_indices_q_block_stride;
     int kv_indices_max_slices;
     int kv_slice_size;
+    // Alternatively, the slice bitmask [batch, h_k, num_q_blocks, num_slices] (one byte per slice, 0 or 1),
+    // converted to slice indices inside the kernel.
+    uint8_t * __restrict__ kv_mask;
+    index_t kv_mask_batch_stride;
+    index_t kv_mask_head_stride;
+    index_t kv_mask_q_block_stride;
+    int kv_mask_num_slices;
     // Sliced attention LPT scheduling: buffer for all query tiles sorted by decreasing number of keys.
     // If set, the persistent scheduler takes tiles in this order from a GPU work queue.
     int * __restrict__ sliced_tile_order;

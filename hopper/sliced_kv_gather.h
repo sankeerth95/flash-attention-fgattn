@@ -235,4 +235,178 @@ struct SlicedKVGather {
 
 };
 
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Mask mode: the slices of a query tile come from its row of a slice bitmask kv_mask[b, h, m_block, 0 .. n_k)
+// (one byte per slice, 0 or 1) instead of from kv_indices. The rank-j kept slice of the row (in increasing
+// slice order) plays the role of kv_indices[j], so the packed key sequence is the same as with kv_indices
+// built from that mask by keep_to_kv_indices, and so are the outputs.
+
+// Number of keys a query tile attends to: kept slices * slice_size, minus the part of a kept, partial last
+// slice that lies past seqlen_k. Called by all 32 lanes of a warp.
+CUTLASS_DEVICE
+int sliced_mask_kv_len(uint8_t const* const mask_row, int const n_k, int const slice_size, int const seqlen_k) {
+    auto nonzero_bytes = [](uint32_t w) {  // number of nonzero bytes of w
+        w |= w >> 4; w |= w >> 2; w |= w >> 1;
+        return __popc(w & 0x01010101u);
+    };
+    int const lane = threadIdx.x % cutlass::NumThreadsPerWarp;
+    int count = 0;
+    int n_vec = 0;  // leading 16-byte vectors, if the row is 16-byte aligned
+    if (reinterpret_cast<uintptr_t>(mask_row) % 16 == 0) {
+        n_vec = n_k / 16;
+        for (int i = lane; i < n_vec; i += cutlass::NumThreadsPerWarp) {
+            uint4 const w = reinterpret_cast<uint4 const*>(mask_row)[i];
+            count += nonzero_bytes(w.x) + nonzero_bytes(w.y) + nonzero_bytes(w.z) + nonzero_bytes(w.w);
+        }
+    }
+    for (int i = n_vec * 16 + lane; i < n_k; i += cutlass::NumThreadsPerWarp) { count += mask_row[i] != 0; }
+    count = __reduce_add_sync(0xffffffff, count);
+    int const last_slice_len = seqlen_k - (n_k - 1) * slice_size;
+    bool const last_partial_kept = last_slice_len < slice_size && mask_row[n_k - 1] != 0;
+    return count * slice_size - (last_partial_kept ? slice_size - last_slice_len : 0);
+}
+
+// Gather loader for mask mode. The key rows are found by rank/select on the mask row instead of loaded from
+// kv_indices; the broadcast and the copies are those of SlicedKVGather.
+// The mainloop visits key tiles from the last to the first, so each warp scans the mask row backward in
+// chunks, with a cursor that carries over from one key tile to the next (the row is scanned once per query
+// tile). The kept slices of a chunk have consecutive ranks ending at rank_hi; each lane whose row needs one of
+// them selects its slice in the chunk. All producer warps run the same scan, so no synchronization is needed.
+//  - Narrow chunks: 32 slices, one per lane; a ballot ranks the kept slices and __fns selects.
+//  - Wide chunks: 512 slices, 16 per lane loaded as one uint4, with the next chunk prefetched. A warp prefix
+//    sum of the lanes' kept counts ranks the kept slices; a lane finds the lane holding its rank by binary
+//    search over the prefix sums with __shfl_sync, and the slice in that lane's 16 with __fns. A wide step
+//    costs more, so it is used when a key tile spans many slices (small slices or a sparse row: at least
+//    kBlockN slices per key tile on average) and the row is 16-byte aligned.
+template <int kBlockN, int kHeadDim, int kHeadDimV, int NumThreads, typename Element, bool KV_Same_Iter=false>
+struct SlicedKVGatherFromMask : SlicedKVGather<kBlockN, kHeadDim, kHeadDimV, NumThreads, Element, KV_Same_Iter> {
+
+    using Base = SlicedKVGather<kBlockN, kHeadDim, kHeadDimV, NumThreads, Element, KV_Same_Iter>;
+    using ShapeKVMask = typename Base::ShapeKVIndices;    // (batch, h_k, num_q_blocks, num_slices)
+    using StrideKVMask = typename Base::StrideKVIndices;  // in bytes
+
+    static constexpr int kWarp = cutlass::NumThreadsPerWarp;
+    static constexpr int kWideChunk = 16 * kWarp;   // slices per wide chunk
+    static constexpr int kNarrowChunk = kWarp;      // slices per narrow chunk
+
+    uint8_t const* mask_row;
+    int const n_k;
+    bool wide;        // scan in wide chunks
+    int chunk;        // chunk of the mask row where the scan resumes
+    int rank_hi;      // number of kept slices in chunks 0 .. chunk, i.e. the ranks of chunk's kept slices end here
+
+    CUTLASS_DEVICE
+    SlicedKVGatherFromMask(uint8_t const* const ptr_kv_mask,
+                           ShapeKVMask const &shape_kv_mask, StrideKVMask const &stride_kv_mask,
+                           Element* const ptr_K, typename Base::ShapeKV const &shape_K, typename Base::StrideKV const &stride_K,
+                           Element* const ptr_V, int const headdim_v, typename Base::StrideKV const &stride_V,
+                           cutlass::FastDivmod const &slice_size_divmod,
+                           int const bidb, int const bidh, int const m_block, int const thread_idx, int const kv_len)
+        : Base(nullptr, typename Base::ShapeKVIndices{}, typename Base::StrideKVIndices{},
+               ptr_K, shape_K, stride_K, ptr_V, headdim_v, stride_V,
+               slice_size_divmod, bidb, bidh, m_block, thread_idx, kv_len)
+        , mask_row(ptr_kv_mask + bidb * get<0>(stride_kv_mask) + bidh * get<1>(stride_kv_mask) + m_block * get<2>(stride_kv_mask))
+        , n_k(get<3>(shape_kv_mask))
+        , rank_hi((kv_len + slice_size_divmod.divisor - 1) / slice_size_divmod.divisor)  // number of kept slices
+    {
+        // Slices per key tile on average: kBlockN / slice_size * n_k / kept slices.
+        wide = reinterpret_cast<uintptr_t>(mask_row) % 16 == 0
+            && int64_t(slice_size_divmod.divisor) * rank_hi * kBlockN <= int64_t(kBlockN) * n_k;
+        chunk = (n_k - 1) / (wide ? kWideChunk : kNarrowChunk);
+    }
+
+    // Bit b set iff slice s0 + b (b < 16) is kept. s0 is a multiple of 16.
+    CUTLASS_DEVICE
+    uint32_t kept_bits16(int const s0) const {
+        auto nonzero_bytes = [](uint32_t x) {  // bit i set iff byte i of x is nonzero
+            x |= x >> 4; x |= x >> 2; x |= x >> 1;
+            x &= 0x01010101u;
+            return (x | (x >> 7) | (x >> 14) | (x >> 21)) & 0xFu;
+        };
+        if (s0 + 16 <= n_k) {
+            uint4 const w = *reinterpret_cast<uint4 const*>(mask_row + s0);
+            return nonzero_bytes(w.x) | (nonzero_bytes(w.y) << 4) | (nonzero_bytes(w.z) << 8) | (nonzero_bytes(w.w) << 12);
+        }
+        uint32_t bits = 0;
+        for (int b = 0; b < 16 && s0 + b < n_k; ++b) { bits |= uint32_t(mask_row[s0 + b] != 0) << b; }
+        return bits;
+    }
+
+    template <bool Seqlenk_mask=false, bool First_iter=false>
+    CUTLASS_DEVICE
+    void load_indices(const int n_block) {
+        // Ranks (and offsets) of the slices of the rows this lane owns, as in SlicedKVGather::load_indices.
+        int rank[Base::kIdxPerLane], slice[Base::kIdxPerLane];
+        bool valid[Base::kIdxPerLane];
+        #pragma unroll
+        for (int i = 0; i < Base::kIdxPerLane; ++i) {
+            int const q = i * kWarp + this->lane;
+            int const row = (q / Base::kRowsPerWarpStep) * Base::kRowsPerStep + this->warp_row_offset + q % Base::kRowsPerWarpStep;
+            int const pos = n_block * kBlockN + row;
+            int slice_offset;
+            rank[i] = this->slice_size_divmod.divmod(slice_offset, pos);
+            valid[i] = ((i + 1) * kWarp <= Base::kRowsPerWarp || q < Base::kRowsPerWarp)
+                && (!Seqlenk_mask || pos < this->kv_len);
+            this->tKrSliceOffset[i] = valid[i] ? slice_offset : 0;
+            slice[i] = 0;  // rows past kv_len read key row 0, as in SlicedKVGather
+        }
+        int const rank_tile_lo = this->slice_size_divmod.divide(n_block * kBlockN);  // lowest rank of this key tile
+        if (wide) {
+            int const lane = this->lane;
+            uint32_t kept = kept_bits16(chunk * kWideChunk + 16 * lane);
+            while (true) {
+                uint32_t const kept_next = chunk > 0 ? kept_bits16((chunk - 1) * kWideChunk + 16 * lane) : 0;  // prefetch
+                // Ranks of this lane's kept slices start at rank_lo + kept_before.
+                int const count = __popc(kept);
+                int kept_upto = count;  // inclusive prefix sum over lanes
+                #pragma unroll
+                for (int d = 1; d < kWarp; d *= 2) {
+                    int const other = __shfl_up_sync(0xffffffff, kept_upto, d);
+                    if (lane >= d) { kept_upto += other; }
+                }
+                int const kept_before = kept_upto - count;
+                int const rank_lo = rank_hi - __shfl_sync(0xffffffff, kept_upto, kWarp - 1);
+                #pragma unroll
+                for (int i = 0; i < Base::kIdxPerLane; ++i) {
+                    bool const needed = valid[i] && rank[i] >= rank_lo && rank[i] < rank_hi;
+                    int const r = rank[i] - rank_lo;  // rank within the chunk
+                    // The holder of r is the last lane with kept_before <= r.
+                    int holder = 0;
+                    #pragma unroll
+                    for (int step = kWarp / 2; step > 0; step /= 2) {
+                        if (__shfl_sync(0xffffffff, kept_before, holder + step) <= r) { holder += step; }
+                    }
+                    int const holder_before = __shfl_sync(0xffffffff, kept_before, holder);
+                    uint32_t const holder_kept = __shfl_sync(0xffffffff, kept, holder);
+                    if (needed) { slice[i] = chunk * kWideChunk + 16 * holder + __fns(holder_kept, 0, r - holder_before + 1); }
+                }
+                // The chunk holding the tile's lowest rank is where the next (lower) key tile starts.
+                if (rank_lo <= rank_tile_lo || chunk == 0) { break; }
+                rank_hi = rank_lo;
+                --chunk;
+                kept = kept_next;
+            }
+        } else {
+            while (true) {
+                int const s = chunk * kNarrowChunk + this->lane;
+                uint32_t const kept = __ballot_sync(0xffffffff, s < n_k && mask_row[s] != 0);
+                int const rank_lo = rank_hi - __popc(kept);
+                #pragma unroll
+                for (int i = 0; i < Base::kIdxPerLane; ++i) {
+                    if (valid[i] && rank[i] >= rank_lo && rank[i] < rank_hi) {
+                        slice[i] = chunk * kNarrowChunk + __fns(kept, 0, rank[i] - rank_lo + 1);
+                    }
+                }
+                if (rank_lo <= rank_tile_lo || chunk == 0) { break; }
+                rank_hi = rank_lo;
+                --chunk;
+            }
+        }
+        #pragma unroll
+        for (int i = 0; i < Base::kIdxPerLane; ++i) { this->tKrSlice[i] = slice[i]; }
+        if constexpr (First_iter && !KV_Same_Iter) { this->copy_K_indices_to_V(); }
+    };
+
+};
+
 } // namespace flash

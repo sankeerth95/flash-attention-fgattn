@@ -28,8 +28,9 @@ using namespace cute;
 
 template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element, typename ElementOut,
           bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool IsSliced, bool SlicedLPT, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
-          bool PackGQA, bool Split, bool V_colmajor>
+          bool PackGQA, bool Split, bool V_colmajor, bool SlicedMask=false>
 void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+    static_assert(!SlicedMask || (IsSliced && !PagedKVNonTMA), "SlicedMask is for sliced attention with gathered K/V");
     static_assert(!SlicedLPT || (IsSliced && !Is_causal && !Is_local && !Varlen && !Split), "SlicedLPT is for non-causal sliced attention");
     static_assert(!(Is_causal && Is_local), "Causal and Local cannot be enabled at the same time");
     static_assert(!(AppendKV && V_colmajor), "AppendKV and V_colmajor cannot be enabled at the same time");
@@ -55,7 +56,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using ClusterShape = cute::Shape<Int<ClusterM>, _1, _1>;
     using CollectiveMainloop = std::conditional_t<
         Arch >= 90,
-        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, IsSliced>,
+        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, IsSliced, SlicedMask>,
         flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm80, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split, IsSliced>
     >;
     using CollectiveEpilogue = flash::CollectiveEpilogueFwd<TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, PackGQA, Split, FP8_TransposeV>;
@@ -159,9 +160,12 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         IsSliced ? static_cast<int const*>(params.q_block_order) : nullptr,
         IsSliced ? params.q_block_order_batch_stride : int64_t(0),
         IsSliced ? params.q_block_order_head_stride : int64_t(0),
-        IsSliced ? static_cast<int const*>(params.kv_indices) : nullptr,
-        {params.b_k, params.h_k, params.num_q_blocks, params.kv_indices_max_slices},  // shape_kv_indices
-        {params.kv_indices_batch_stride, params.kv_indices_head_stride, params.kv_indices_q_block_stride, _1{}},  // stride_kv_indices
+        // With SlicedMask, the slice bitmask takes the place of kv_indices
+        !IsSliced ? nullptr : (!SlicedMask ? static_cast<int const*>(params.kv_indices) : reinterpret_cast<int const*>(params.kv_mask)),
+        {params.b_k, params.h_k, params.num_q_blocks, !SlicedMask ? params.kv_indices_max_slices : params.kv_mask_num_slices},  // shape_kv_indices
+        !SlicedMask
+            ? cute::Stride<int64_t, int64_t, int64_t, _1>{params.kv_indices_batch_stride, params.kv_indices_head_stride, params.kv_indices_q_block_stride, _1{}}
+            : cute::Stride<int64_t, int64_t, int64_t, _1>{params.kv_mask_batch_stride, params.kv_mask_head_stride, params.kv_mask_q_block_stride, _1{}},  // stride_kv_indices
         params.kv_slice_size > 0 ? params.kv_slice_size : 1
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
@@ -263,7 +267,13 @@ void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
                             if constexpr (IsSliced && !Is_causal && !Is_local && !Varlen && !Split) {
                                 BOOL_SWITCH(params.sliced_tile_order != nullptr, SlicedLPT, [&] {
-                                    run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, SlicedLPT, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
+                                    if constexpr (!PagedKVNonTMA) {
+                                        BOOL_SWITCH(params.kv_mask != nullptr, SlicedMask, [&] {
+                                            run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, SlicedLPT, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, SlicedMask>(params, stream);
+                                        });
+                                    } else {
+                                        run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, SlicedLPT, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
+                                    }
                                 });
                             } else {
                                 run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, false /*SlicedLPT*/, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);

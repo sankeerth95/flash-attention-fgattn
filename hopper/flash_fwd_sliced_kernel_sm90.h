@@ -19,6 +19,7 @@
 #include "seqlen.h"
 #include "utils.h"
 #include "softmax.h"
+#include "sliced_kv_gather.h"
 
 namespace flash {
 
@@ -172,6 +173,33 @@ public:
     static dim3
     get_block_shape() {
         return dim3(MaxThreadsPerBlock, 1, 1);
+    }
+
+    // Number of keys query tile m_block attends to. In SlicedMask mode without kv_lengths, it is counted from the
+    // tile's row of the slice bitmask (by every warp, which all need it before the tile starts).
+    CUTLASS_DEVICE
+    static int
+    sliced_seqlen_k(Params const& params, int const bidb, int const bidh_kv, int const m_block) {
+        if constexpr (CollectiveMainloop::SlicedMask) {
+            if (params.mainloop.ptr_kv_lengths != nullptr) {
+                return params.mainloop.ptr_kv_lengths[
+                    bidb * params.mainloop.kv_lengths_batch_stride + bidh_kv * params.mainloop.kv_lengths_head_stride + m_block];
+            }
+            auto const& stride = params.mainloop.stride_kv_indices;
+            uint8_t const* mask_row = reinterpret_cast<uint8_t const*>(params.mainloop.ptr_kv_indices)
+                + bidb * get<0>(stride) + bidh_kv * get<1>(stride) + m_block * get<2>(stride);
+            return flash::sliced_mask_kv_len(mask_row, get<3>(params.mainloop.shape_kv_indices),
+                                             params.mainloop.kv_slice_size_divmod.divisor, size<0>(params.mainloop.shape_K));
+        } else {
+            return params.mainloop.ptr_kv_lengths != nullptr
+                ? params.mainloop.ptr_kv_lengths[
+                    bidb * params.mainloop.kv_lengths_batch_stride
+                    + bidh_kv * params.mainloop.kv_lengths_head_stride
+                    + m_block]
+                : (!params.mainloop.ptr_pagetable
+                    ? size<0>(params.mainloop.shape_K)
+                    : size<0>(params.mainloop.shape_K) * size<3>(params.mainloop.shape_pagetable));
+        }
     }
 
     CUTLASS_DEVICE
@@ -334,14 +362,7 @@ public:
                 int const bidh = get<1>(block_coord);
                 int const bidb = get<2>(block_coord);
                 int const bidh_kv = !PackGQA ? params.mainloop.qhead_per_khead_divmod.divide(bidh) : bidh;
-                int const seqlen_k = params.mainloop.ptr_kv_lengths != nullptr
-                    ? params.mainloop.ptr_kv_lengths[
-                        bidb * params.mainloop.kv_lengths_batch_stride
-                        + bidh_kv * params.mainloop.kv_lengths_head_stride
-                        + m_block]
-                    : (!params.mainloop.ptr_pagetable
-                        ? size<0>(params.mainloop.shape_K)
-                        : size<0>(params.mainloop.shape_K) * size<3>(params.mainloop.shape_pagetable));
+                int const seqlen_k = sliced_seqlen_k(params, bidb, bidh_kv, m_block);
                 SeqlenInfo_t seqlen_info{
                     bidb,
                     get<0>(params.mainloop.shape_Q),
@@ -394,14 +415,7 @@ public:
                 int const bidh = get<1>(block_coord);
                 int const bidb = get<2>(block_coord);
                 int const bidh_kv = !PackGQA ? params.mainloop.qhead_per_khead_divmod.divide(bidh) : bidh;
-                int const seqlen_k = params.mainloop.ptr_kv_lengths != nullptr
-                    ? params.mainloop.ptr_kv_lengths[
-                        bidb * params.mainloop.kv_lengths_batch_stride
-                        + bidh_kv * params.mainloop.kv_lengths_head_stride
-                        + m_block]
-                    : (!params.mainloop.ptr_pagetable
-                        ? size<0>(params.mainloop.shape_K)
-                        : size<0>(params.mainloop.shape_K) * size<3>(params.mainloop.shape_pagetable));
+                int const seqlen_k = sliced_seqlen_k(params, bidb, bidh_kv, m_block);
                 SeqlenInfo_t seqlen_info{
                     bidb,
                     get<0>(params.mainloop.shape_Q),
