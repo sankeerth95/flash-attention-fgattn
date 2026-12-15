@@ -17,6 +17,8 @@
 #include "tile_size.h"
 #include "tile_scheduler.hpp"
 #include "flash_fwd_kernel_sm90.h"
+#include "flash_fwd_sliced_kernel_sm90.h"
+#include "sliced_scheduler.h"
 #include "flash_fwd_kernel_sm80.h"
 #include "mainloop_fwd_sm90_tma_gmma_ws.hpp"
 #include "mainloop_fwd_sm80.hpp"
@@ -25,9 +27,11 @@
 using namespace cute;
 
 template <int Arch, int kHeadDim, int kHeadDimV, int ClusterM, typename Element, typename ElementOut,
-          bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
-          bool PackGQA, bool Split, bool V_colmajor>
+          bool Is_causal, bool Is_local, bool Has_softcap, bool Varlen, bool IsSliced, bool SlicedLPT, bool PagedKVNonTMA, bool AppendKV, bool HasQv,
+          bool PackGQA, bool Split, bool V_colmajor, bool SlicedMask=false>
 void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
+    static_assert(!SlicedMask || (IsSliced && !PagedKVNonTMA), "SlicedMask is for sliced attention with gathered K/V");
+    static_assert(!SlicedLPT || (IsSliced && !Is_causal && !Is_local && !Varlen && !Split), "SlicedLPT is for non-causal sliced attention");
     static_assert(!(Is_causal && Is_local), "Causal and Local cannot be enabled at the same time");
     static_assert(!(AppendKV && V_colmajor), "AppendKV and V_colmajor cannot be enabled at the same time");
     static_assert(!(AppendKV && !Varlen), "AppendKV requires Varlen");
@@ -36,7 +40,8 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using ArchTag = std::conditional_t<Arch >= 90, cutlass::arch::Sm90, cutlass::arch::Sm80>;
 
     // Can't use structured binding since it's not compatible with constexpr
-    static constexpr std::tuple<int, int, bool, bool> kBlockMN_RS_IntraWGOverlap = tile_size_fwd_sm90(kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(Element) /*element_size*/, V_colmajor, PagedKVNonTMA, Has_softcap);
+    // Sliced attention always loads K/V with cp.async, so it takes the same tile sizes as PagedKVNonTMA.
+    static constexpr std::tuple<int, int, bool, bool> kBlockMN_RS_IntraWGOverlap = tile_size_fwd_sm90(kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(Element) /*element_size*/, V_colmajor, PagedKVNonTMA || IsSliced, Has_softcap);
     static constexpr std::tuple<int, int, int, int, bool> kBlockMN_kNWarps_Stages_RS = tile_size_fwd_sm8x(Arch == 86 || Arch == 89, kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(Element) /*element_size*/, PagedKVNonTMA, Varlen && Split, Has_softcap, AppendKV);
     static constexpr int kBlockM = Arch >= 90 ? std::get<0>(kBlockMN_RS_IntraWGOverlap) : std::get<0>(kBlockMN_kNWarps_Stages_RS);
     static constexpr int kBlockN = Arch >= 90 ? std::get<1>(kBlockMN_RS_IntraWGOverlap) : std::get<1>(kBlockMN_kNWarps_Stages_RS);
@@ -51,8 +56,8 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using ClusterShape = cute::Shape<Int<ClusterM>, _1, _1>;
     using CollectiveMainloop = std::conditional_t<
         Arch >= 90,
-        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor>,
-        flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm80, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split>
+        flash::CollectiveMainloopFwdSm90<kStages, ClusterShape, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm90, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, HasQv, MmaPV_is_RS, IntraWGOverlap, PackGQA, Split, V_colmajor, IsSliced, SlicedMask>,
+        flash::CollectiveMainloopFwdSm80<kNWarps, kStages, Q_in_regs, TileShape_MNK, kHeadDimV, Element, float, cutlass::arch::Sm80, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV, PackGQA, Split, IsSliced>
     >;
     using CollectiveEpilogue = flash::CollectiveEpilogueFwd<TileShape_MNK_PV, ClusterShape, ElementOut, ArchTag, CollectiveMainloop::NumMmaThreads, Varlen, PackGQA, Split, FP8_TransposeV>;
 
@@ -62,7 +67,9 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using SchedulerPersistent = std::conditional_t<Varlen,
         flash::VarlenDynamicPersistentTileScheduler<kBlockM, kBlockN, CollectiveMainloop::NumMmaThreads, NumProducerThreads, Split, PackGQA, Arch >= 90 /*WarpSpecialized*/, LPT, Sort, true /*Prepared*/>,
         std::conditional_t<!Is_causal && !Is_local,
-            flash::StaticPersistentTileScheduler<Split>,
+            std::conditional_t<SlicedLPT,
+                flash::SlicedLPTTileScheduler<CollectiveMainloop::NumMmaThreads, NumProducerThreads, Arch >= 90 /*WarpSpecialized*/>,
+                flash::StaticPersistentTileScheduler<Split, PackGQA>>,
             flash::DynamicPersistentTileScheduler<CollectiveMainloop::NumMmaThreads, NumProducerThreads, Split, PackGQA, Arch >= 90 /*WarpSpecialized*/>
         >
     >;
@@ -75,7 +82,12 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     using Scheduler = std::conditional_t<!UsePersistentScheduler, SchedulerSingleTile, SchedulerPersistent>;
     using AttnKernel = std::conditional_t<
         Arch >= 90,
-        flash::enable_sm90_or_later<flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>>,
+        flash::enable_sm90_or_later<
+            std::conditional_t<IsSliced,
+                flash::FlashSlicedAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>,
+                flash::FlashAttnFwdSm90<CollectiveMainloop, CollectiveEpilogue, Scheduler>
+            >
+        >,
         flash::enable_sm80_to_sm89<flash::FlashAttnFwdSm80<CollectiveMainloop, CollectiveEpilogue, Scheduler>>
     >;
 
@@ -89,6 +101,20 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         cute::conditional_return<!V_colmajor>(
             make_stride(params.v_row_stride, _1{}, params.v_head_stride, !is_varlen_k ? params.v_batch_stride : 0),
             make_stride(_1{}, params.v_dim_stride, params.v_head_stride, !is_varlen_k ? params.v_batch_stride : 0));
+    typename CollectiveMainloop::ShapePageTable shape_page_table;
+    typename CollectiveMainloop::StridePageTable stride_page_table;
+    if constexpr (IsSliced) {
+        shape_page_table = make_shape(params.kv_batch_idx ? params.b_k : params.b,
+                                      params.h_k, params.num_q_blocks,
+                                      !params.page_table ? 0 : params.seqlen_k / params.page_size);
+        stride_page_table = make_stride(params.page_table_batch_stride,
+                                        params.page_table_hk_stride,
+                                        params.page_table_num_q_blocks_stride, _1{});
+    } else {
+        shape_page_table = make_shape(params.kv_batch_idx ? params.b_k : params.b,
+                                      !params.page_table ? 0 : params.seqlen_k / params.page_size);
+        stride_page_table = make_stride(params.page_table_batch_stride, _1{});
+    }
     typename CollectiveMainloop::Arguments mainloop_args {
         static_cast<Element const*>(params.q_ptr),
         {seqlen_q, params.d, params.h, batch_q},  // shape_Q
@@ -114,9 +140,8 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         {params.rotary_dim / 2, _1{}},  // stride_rotary_sin
         params.is_rotary_interleaved,
         params.page_table,
-        // if page_size is not set, avoid dividing by zero
-        {params.kv_batch_idx ? params.b_k : params.b, !params.page_table ? 0 : params.seqlen_k / params.page_size}, // shape_page_table
-        {params.page_table_batch_stride, _1{}},  // stride_page_table
+        shape_page_table,   // 4D when IsSliced, 2D otherwise
+        stride_page_table,  // 4D when IsSliced, 2D otherwise
         params.scale_softmax,
         params.q_descale_ptr, params.k_descale_ptr, params.v_descale_ptr,
         {params.q_descale_batch_stride, params.q_descale_head_stride},
@@ -128,7 +153,20 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         params.kv_batch_idx,
         params.cu_seqlens_q, params.cu_seqlens_k, params.cu_seqlens_knew,
         params.seqused_q, params.seqused_k,
-        params.leftpad_k, params.seqlens_rotary
+        params.leftpad_k, params.seqlens_rotary,
+        IsSliced ? static_cast<int const*>(params.kv_lengths) : nullptr,
+        IsSliced ? params.kv_lengths_batch_stride : int64_t(0),
+        IsSliced ? params.kv_lengths_head_stride : int64_t(0),
+        IsSliced ? static_cast<int const*>(params.q_block_order) : nullptr,
+        IsSliced ? params.q_block_order_batch_stride : int64_t(0),
+        IsSliced ? params.q_block_order_head_stride : int64_t(0),
+        // With SlicedMask, the slice bitmask takes the place of kv_indices
+        !IsSliced ? nullptr : (!SlicedMask ? static_cast<int const*>(params.kv_indices) : reinterpret_cast<int const*>(params.kv_mask)),
+        {params.b_k, params.h_k, params.num_q_blocks, !SlicedMask ? params.kv_indices_max_slices : params.kv_mask_num_slices},  // shape_kv_indices
+        !SlicedMask
+            ? cute::Stride<int64_t, int64_t, int64_t, _1>{params.kv_indices_batch_stride, params.kv_indices_head_stride, params.kv_indices_q_block_stride, _1{}}
+            : cute::Stride<int64_t, int64_t, int64_t, _1>{params.kv_mask_batch_stride, params.kv_mask_head_stride, params.kv_mask_q_block_stride, _1{}},  // stride_kv_indices
+        params.kv_slice_size > 0 ? params.kv_slice_size : 1
     };
     typename CollectiveEpilogue::Arguments epilogue_args {
         static_cast<ElementOut*>(params.o_ptr),
@@ -156,8 +194,19 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
         params.num_splits_dynamic_ptr,
         params.num_m_blocks_ptr,
         params.varlen_batch_idx_ptr,
-        params.num_nheads_in_l2_ptr
+        params.num_nheads_in_l2_ptr,
+        IsSliced ? static_cast<int const*>(params.q_block_order) : nullptr,
+        IsSliced ? params.num_q_blocks : 0,
+        IsSliced ? params.q_block_order_batch_stride : int64_t(0),
+        IsSliced ? params.q_block_order_head_stride : int64_t(0),
+        SlicedLPT ? static_cast<int const*>(params.sliced_tile_order) : nullptr
     };
+
+    if constexpr (SlicedLPT) {
+        // Sort the query tiles by decreasing number of keys on the GPU; the scheduler then hands them out in this order.
+        flash::run_prepare_sliced_lpt_order<kBlockN>(params, num_blocks_m, !PackGQA ? params.h : params.h_k,
+                                                     !PackGQA ? params.h / params.h_k : 1, stream);
+    }
 
     if (Varlen && !params.skip_scheduler_metadata_computation) {
         prepare_varlen_num_blocks(params, stream, PackGQA, kBlockM, kBlockN, Arch >= 90 && params.prepare_varlen_pdl /*enable_pdl*/);
@@ -198,7 +247,7 @@ void run_flash_fwd(Flash_fwd_params &params, cudaStream_t stream) {
     CHECK_CUDA_KERNEL_LAUNCH();
 }
 
-template<int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA>
+template<int Arch, typename T, int kHeadDim, int kHeadDimV, bool Split, bool PagedKVNonTMA, bool Has_softcap, bool PackGQA, bool IsSliced>
 void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
     static_assert(sizeof(T) == 2 || sizeof(T) == 1, "Only 16bit and 8bit are supported");
     static constexpr bool Is_FP8 = cute::is_same_v<T, cutlass::float_e4m3_t> || cute::is_same_v<T, cutlass::float_e5m2_t>;
@@ -208,15 +257,27 @@ void run_mha_fwd_(Flash_fwd_params &params, cudaStream_t stream) {
             static constexpr bool V_colmajor = V_colmajor_ && sizeof(T) == 1;
             VARLEN_SWITCH(params.cu_seqlens_q || params.cu_seqlens_k || params.seqused_q || params.seqused_k || params.leftpad_k, Varlen, [&] {
                 // Only needed here to decide if we should use cluster
-                static constexpr int kBlockM = Arch >= 90 ? std::get<0>(tile_size_fwd_sm90(kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(T) /*element_size*/, V_colmajor, PagedKVNonTMA, Has_softcap)) : 128;
-                static constexpr bool Enable_cluster = Arch == 90 && (sizeof(T) == 2 ? (kHeadDim >= 128) : (kHeadDim == 192)) && !Is_causal && !Is_local && !Split && !PagedKVNonTMA && !Varlen;
+                static constexpr int kBlockM = Arch >= 90 ? std::get<0>(tile_size_fwd_sm90(kHeadDim, kHeadDimV, Is_causal, Is_local, sizeof(T) /*element_size*/, V_colmajor, PagedKVNonTMA || IsSliced, Has_softcap)) : 128;
+                static constexpr bool Enable_cluster = Arch == 90 && (sizeof(T) == 2 ? (kHeadDim >= 128) : (kHeadDim == 192)) && !Is_causal && !Is_local && !Split && !PagedKVNonTMA && !IsSliced && !Varlen;
                 BOOL_SWITCH(params.qv_ptr, HasQV_, [&] {
                     static constexpr bool HasQv = HasQV_ && Arch == 90 && !Is_FP8 && kHeadDim == 64 && kHeadDimV >= 256;
                     APPENDKV_SWITCH(params.knew_ptr, AppendKV, [&] {
                         // Only use Cluster if number of tiles along seqlen_q is even and not varlen
                         CLUSTER_SWITCH(cutlass::ceil_div(params.seqlen_q * (!PackGQA ? 1 : params.h / params.h_k), kBlockM) % 2 == 0, Use_cluster, [&] {
                             static constexpr int ClusterM = Enable_cluster && Use_cluster ? 2 : 1;
-                            run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
+                            if constexpr (IsSliced && !Is_causal && !Is_local && !Varlen && !Split) {
+                                BOOL_SWITCH(params.sliced_tile_order != nullptr, SlicedLPT, [&] {
+                                    if constexpr (!PagedKVNonTMA) {
+                                        BOOL_SWITCH(params.kv_mask != nullptr, SlicedMask, [&] {
+                                            run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, SlicedLPT, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor, SlicedMask>(params, stream);
+                                        });
+                                    } else {
+                                        run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, SlicedLPT, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
+                                    }
+                                });
+                            } else {
+                                run_flash_fwd<Arch, kHeadDim, kHeadDimV, ClusterM, T, T_out, Is_causal, Is_local, Has_softcap, Varlen, IsSliced, false /*SlicedLPT*/, PagedKVNonTMA, AppendKV && Varlen, HasQv, PackGQA, Split, V_colmajor>(params, stream);
+                            }
                         });
                     });
                 });

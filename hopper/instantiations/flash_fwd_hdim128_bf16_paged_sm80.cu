@@ -8,5 +8,8 @@
 #ifndef FLASHATTENTION_DISABLE_HDIM128
 template void run_mha_fwd_<80, cutlass::bfloat16_t, 128, 128, false, true, false, true>(Flash_fwd_params &params, cudaStream_t stream);
 template void run_mha_fwd_<86, cutlass::bfloat16_t, 128, 128, false, true, false, true>(Flash_fwd_params &params, cudaStream_t stream);
+// Sliced attention (IsSliced=true)
+template void run_mha_fwd_<80, cutlass::bfloat16_t, 128, 128, false, true, false, true, true>(Flash_fwd_params &params, cudaStream_t stream);
+template void run_mha_fwd_<86, cutlass::bfloat16_t, 128, 128, false, true, false, true, true>(Flash_fwd_params &params, cudaStream_t stream);
 #endif
 #endif

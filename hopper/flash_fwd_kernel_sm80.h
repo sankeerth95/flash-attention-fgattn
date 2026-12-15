@@ -183,7 +183,13 @@ public:
             SeqlenInfo_t seqlen_info{
                 bidb,
                 get<0>(params.mainloop.shape_Q),
-                !PagedKV ? size<0>(params.mainloop.shape_K) : size<0>(params.mainloop.shape_K) * size<1>(params.mainloop.shape_pagetable),
+                !PagedKV ? size<0>(params.mainloop.shape_K) : [&]() -> int {
+                    if constexpr (CollectiveMainloop::Is_sliced) {
+                        return size<0>(params.mainloop.shape_K) * size<3>(params.mainloop.shape_pagetable);
+                    } else {
+                        return size<0>(params.mainloop.shape_K) * size<1>(params.mainloop.shape_pagetable);
+                    }
+                }(),
                 get<0>(params.mainloop.shape_K_new),
                 params.mainloop.cu_seqlens_q, params.mainloop.cu_seqlens_k, params.mainloop.cu_seqlens_k_new,
                 params.mainloop.seqused_q, params.mainloop.seqused_k, params.mainloop.leftpad_k,

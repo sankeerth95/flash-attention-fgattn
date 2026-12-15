@@ -20,6 +20,7 @@
 #include "mask.h"
 #include "pack_gqa.h"
 #include "paged_kv.h"
+#include "sliced_kv_gather.h"
 #include "rotary.h"
 #include "utils.h"
 #include "sm90_pipeline_no_cluster.hpp"
@@ -30,7 +31,8 @@ using namespace cute;
 
 template <int Stages, class ClusterShape_, class TileShape_MNK_, int kHeadDimV, class Element_, class ElementAccum_, class ArchTag_,
         bool Is_causal_, bool Is_local_, bool Has_softcap_, bool Varlen_, bool PagedKVNonTMA_, bool AppendKV_, bool HasQv_,
-        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_>
+        bool MmaPV_is_RS, bool IntraWGOverlap, bool PackGQA_, bool Split_, bool V_colmajor_, bool Is_sliced_=false,
+        bool SlicedMask_=false>
 struct CollectiveMainloopFwdSm90 {
 
     static constexpr int kStages = Stages;
@@ -54,7 +56,14 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr bool V_colmajor = V_colmajor_;
     static constexpr bool Transpose_V = Is_FP8 && !V_colmajor;
     static constexpr bool Use_TMA_Q = !PackGQA;
-    static constexpr bool Use_TMA_KV = !PagedKVNonTMA;
+    // Sliced attention with K/V gathered row by row from kv_indices (no paging). Selected by
+    // Is_sliced without PagedKVNonTMA; Is_sliced with PagedKVNonTMA is the paged-KV formulation.
+    static constexpr bool SlicedGather = Is_sliced_ && !PagedKVNonTMA_;
+    static constexpr bool Use_TMA_KV = !PagedKVNonTMA && !SlicedGather;
+    // SlicedGather taking the slices of each query tile from a slice bitmask instead of kv_indices, converted on
+    // the fly (sliced_kv_gather.h). The bitmask is passed in the kv_indices fields (ptr, shape, stride in bytes).
+    static constexpr bool SlicedMask = SlicedMask_;
+    static_assert(!SlicedMask || SlicedGather);
     static_assert(Use_TMA_KV || CUTE_STATIC_V(size(ClusterShape{})) == 1, "If not using TMA for KV, ClusterShape must be 1");
     static_assert(Use_TMA_KV || !V_colmajor, "If not using TMA for KV, V_colmajor is not supported");
     static constexpr bool SameHeadDim = get<2>(TileShape_MNK{}) == kHeadDimV;
@@ -70,7 +79,7 @@ struct CollectiveMainloopFwdSm90 {
     static constexpr int kHeadDim = get<2>(TileShape_MNK{});
 
     using SeqlenInfo_t = flash::SeqlenInfoQKNewK<Varlen, AppendKV>;
-    using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local, PackGQA, Split>;
+    using BlockMN_t = flash::BlockMN<SeqlenInfo_t, kBlockM, kBlockN, Is_causal, Is_local, PackGQA, Split, Is_sliced_>;
 
     static_assert(!LargeHeadDimV || kHeadDimV % 256 == 0);
     static_assert(!LargeHeadDimV || kBlockM <= 64, "kBlockM must be 64 or less for large Headdim_V");
@@ -239,8 +248,14 @@ struct CollectiveMainloopFwdSm90 {
     // ((qhead_per_khead, seqlen_q), d, nheads_kv, batch, num_splits)
     using ShapeQPacked = std::conditional_t<!PackGQA, ShapeQKV, cute::Shape<cute::Shape<int32_t, int32_t>, int32_t, int32_t, int32_t>>;
     using StrideQPacked = std::conditional_t<!PackGQA, StrideQK, cute::Stride<cute::Stride<int64_t, int64_t>, _1, int64_t, int64_t>>;
-    using ShapePageTable = cute::Shape<int32_t, int32_t>;  // (batch, max_num_pages_per_seq)
-    using StridePageTable = cute::Stride<int64_t, _1>;
+    using ShapePageTable = std::conditional_t<Is_sliced_,
+        cute::Shape<int32_t, int32_t, int32_t, int32_t>,  // (batch, h_k, num_q_blocks, max_num_pages_per_seq)
+        cute::Shape<int32_t, int32_t>>;                   // (batch, max_num_pages_per_seq)
+    using StridePageTable = std::conditional_t<Is_sliced_,
+        cute::Stride<int64_t, int64_t, int64_t, _1>,
+        cute::Stride<int64_t, _1>>;
+    using ShapeKVIndices = cute::Shape<int32_t, int32_t, int32_t, int32_t>;  // (batch, h_k, num_q_blocks, max_num_slices)
+    using StrideKVIndices = cute::Stride<int64_t, int64_t, int64_t, _1>;
     using ShapeRotary = cute::Shape<int32_t, int32_t>;  // (seqlen_ro, rotary_dim // 2)
     using StrideRotary = cute::Stride<int64_t, _1>;
     using StrideDescale = cute::Stride<int64_t, int64_t>;
@@ -396,6 +411,19 @@ struct CollectiveMainloopFwdSm90 {
         int const* const seqused_k = nullptr;
         int const* const leftpad_k = nullptr;
         int const* const seqlens_rotary = nullptr;
+        // Per-tile variable KV lengths for sliced attention [batch, h_k, num_q_blocks]
+        int const* const ptr_kv_lengths = nullptr;
+        int64_t kv_lengths_batch_stride = 0;
+        int64_t kv_lengths_head_stride = 0;
+        int const* const ptr_q_block_order = nullptr;
+        int64_t q_block_order_batch_stride = 0;
+        int64_t q_block_order_head_stride = 0;
+        // Sliced attention gather: slice indices [batch, h_k, num_q_blocks, max_num_slices] into the key sequence,
+        // or if SlicedMask, the slice bitmask [batch, h_k, num_q_blocks, num_slices] (uint8, strides in bytes)
+        int const* const ptr_kv_indices = nullptr;
+        ShapeKVIndices const shape_kv_indices = {};
+        StrideKVIndices const stride_kv_indices = {};
+        int const kv_slice_size = 1;
     };
 
     // Device side kernel params
@@ -453,6 +481,17 @@ struct CollectiveMainloopFwdSm90 {
         int const* const seqused_k = nullptr;
         int const* const leftpad_k = nullptr;
         int const *const seqlens_rotary = nullptr;
+        // Per-tile variable KV lengths for sliced attention [batch, h_k, num_q_blocks]
+        int const* const ptr_kv_lengths = nullptr;
+        int64_t kv_lengths_batch_stride = 0;
+        int64_t kv_lengths_head_stride = 0;
+        int const* const ptr_q_block_order = nullptr;
+        int64_t q_block_order_batch_stride = 0;
+        int64_t q_block_order_head_stride = 0;
+        int const* const ptr_kv_indices = nullptr;
+        ShapeKVIndices const shape_kv_indices = {};
+        StrideKVIndices const stride_kv_indices = {};
+        cutlass::FastDivmod kv_slice_size_divmod;
     };
 
     static Params
@@ -564,7 +603,11 @@ struct CollectiveMainloopFwdSm90 {
                 !Split ? 1 : args.num_splits,
                 args.kv_batch_idx,
                 args.cu_seqlens_q, args.cu_seqlens_k, args.cu_seqlens_k_new,
-                args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary};
+                args.seqused_q, args.seqused_k, args.leftpad_k, args.seqlens_rotary,
+                args.ptr_kv_lengths, args.kv_lengths_batch_stride, args.kv_lengths_head_stride,
+                args.ptr_q_block_order, args.q_block_order_batch_stride, args.q_block_order_head_stride,
+                args.ptr_kv_indices, args.shape_kv_indices, args.stride_kv_indices,
+                cutlass::FastDivmod(args.kv_slice_size)};
     }
 
     /// Issue Tma Descriptor Prefetch -- ideally from a single thread for best performance
@@ -606,11 +649,12 @@ struct CollectiveMainloopFwdSm90 {
         int const bidb = get<2>(block_coord);
         int const split_idx = get<3>(block_coord);
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
-            seqlen_info, m_block, bidb, split_idx, params.num_splits,
+            seqlen_info, m_block, bidb, bidh, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod);
+            params.qhead_per_khead_divmod,
+            params.ptr_kv_lengths, params.kv_lengths_batch_stride, params.kv_lengths_head_stride);
         // It's possible to have n_block_max <= n_block_min. Loading K can cause illegal memory access.
-        if constexpr (Is_causal || Is_local || Varlen || Split) {
+        if constexpr (Is_causal || Is_local || Varlen || Split || SlicedGather) {
             if (n_block_max <= n_block_min) {
                 scheduler_prefetch();
                 return;
@@ -690,14 +734,34 @@ struct CollectiveMainloopFwdSm90 {
         // This is used to index into the batch dimension of mK and mV
         int const bidb_kv_idx = !is_varlen_k && !params.ptr_pagetable ? bidb_kv : 0;
 
-        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/>;
-        PagedKVManager_t paged_kv_manager(
-            params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
-            params.ptr_K, params.shape_K, params.stride_K,
-            params.ptr_V, params.headdim_v, params.stride_V,
-            params.page_size_divmod, params.blockN_per_page_size_divmod,
-            bidb_kv, bidh_kv, thread_idx, seqlen_info.seqlen_k, seqlen_info.leftpad_k, bidb_kv_idx
-        );
+        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/, 1 /*LoadsPerRow_LB*/, Is_sliced_>;
+        using SlicedKVGather_t = SlicedKVGather<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/>;
+        using SlicedKVGatherFromMask_t = SlicedKVGatherFromMask<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumProducerThreads, Element, Transpose_V || !IntraWGOverlap /*KV_Same_Iter*/>;
+        // With SlicedGather this is the gather loader, otherwise the paged-KV manager (which also serves the TMA path).
+        auto kv_loader = [&] {
+            if constexpr (SlicedMask) {
+                return SlicedKVGatherFromMask_t(
+                    reinterpret_cast<uint8_t const*>(params.ptr_kv_indices), params.shape_kv_indices, params.stride_kv_indices,
+                    params.ptr_K, params.shape_K, params.stride_K,
+                    params.ptr_V, params.headdim_v, params.stride_V,
+                    params.kv_slice_size_divmod,
+                    bidb_kv, bidh_kv, m_block, thread_idx, seqlen_info.seqlen_k);
+            } else if constexpr (SlicedGather) {
+                return SlicedKVGather_t(
+                    params.ptr_kv_indices, params.shape_kv_indices, params.stride_kv_indices,
+                    params.ptr_K, params.shape_K, params.stride_K,
+                    params.ptr_V, params.headdim_v, params.stride_V,
+                    params.kv_slice_size_divmod,
+                    bidb_kv, bidh_kv, m_block, thread_idx, seqlen_info.seqlen_k);
+            } else {
+                return PagedKVManager_t(
+                    params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
+                    params.ptr_K, params.shape_K, params.stride_K,
+                    params.ptr_V, params.headdim_v, params.stride_V,
+                    params.page_size_divmod, params.blockN_per_page_size_divmod,
+                    bidb_kv, bidh_kv, thread_idx, seqlen_info.seqlen_k, seqlen_info.leftpad_k, bidb_kv_idx, m_block);
+            }
+        }();
 
         // Set up for transposing V, only used if Transpose_V
         S2RTiledCopyVt s2r_tiled_copy_vt;
@@ -748,13 +812,13 @@ struct CollectiveMainloopFwdSm90 {
 
         auto load_K = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             pipeline_k.producer_acquire(smem_pipe_write);
-            if constexpr (!PagedKVNonTMA) {
-                auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_K_TMA();
+            if constexpr (Use_TMA_KV) {
+                auto [n_block_idx, bidb_kv_idx] = kv_loader.get_indices_for_K_TMA();
                 copy(params.tma_load_K.with(*pipeline_k.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
                     tKgK_TMA(_, n_block_idx, bidb_kv_idx), tKsK_TMA(_, smem_pipe_write.index()));
             } else {
                 constexpr bool Seqlenk_mask = decltype(need_seqlenk_masking_type)::value;
-                paged_kv_manager.template load_K<Seqlenk_mask>(n_block, sK_pi(_, _, smem_pipe_write.index()));
+                kv_loader.template load_K<Seqlenk_mask>(n_block, sK_pi(_, _, smem_pipe_write.index()));
                 pipeline_k.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
             }
         };
@@ -762,13 +826,13 @@ struct CollectiveMainloopFwdSm90 {
         auto load_V = [&] (int const n_block, auto const& smem_pipe_write, auto need_seqlenk_masking_type) {
             auto pipeline_v_load = cute::conditional_return<!Transpose_V>(pipeline_v, pipeline_vt);
             pipeline_v_load.producer_acquire(smem_pipe_write);
-            if constexpr (!PagedKVNonTMA) {
-                auto [n_block_idx, bidb_kv_idx] = paged_kv_manager.get_indices_for_V_TMA();
+            if constexpr (Use_TMA_KV) {
+                auto [n_block_idx, bidb_kv_idx] = kv_loader.get_indices_for_V_TMA();
                 copy(params.tma_load_V.with(*pipeline_v_load.producer_get_barrier(smem_pipe_write), mcast_mask_kv, TMA::CacheHintSm90::EVICT_LAST),
                     tVgVt_TMA(_, n_block_idx, bidb_kv_idx), tVsVt_TMA(_, smem_pipe_write.index()));
             } else {
                 constexpr bool Seqlenk_mask = decltype(need_seqlenk_masking_type)::value;
-                paged_kv_manager.template load_V<Seqlenk_mask>(n_block, sVcpasync(_, _, smem_pipe_write.index()));
+                kv_loader.template load_V<Seqlenk_mask>(n_block, sVcpasync(_, _, smem_pipe_write.index()));
                 pipeline_v_load.producer_commit(smem_pipe_write, cutlass::arch::cpasync_barrier_arrive);
             }
         };
@@ -798,10 +862,12 @@ struct CollectiveMainloopFwdSm90 {
         bool should_load_KV = !Use_TMA_KV || ((SingleProducerWarp || warp_idx_in_warpgroup == 0) && cute::elect_one_sync());
 
         if (should_load_KV) {
-            if constexpr (PagedKVNonTMA) {
-                paged_kv_manager.template load_page_table<true /*Seqlenk_mask*/, true /*First_iter*/>(n_block);
+            if constexpr (SlicedGather) {
+                kv_loader.template load_indices<true /*Seqlenk_mask*/, true /*First_iter*/>(n_block);
+            } else if constexpr (PagedKVNonTMA) {
+                kv_loader.template load_page_table<true /*Seqlenk_mask*/, true /*First_iter*/>(n_block);
             } else {
-                paged_kv_manager.template load_page_table_TMA<true /*First_iter*/>(n_block);
+                kv_loader.template load_page_table_TMA<true /*First_iter*/>(n_block);
             }
             if constexpr (Transpose_V) { load_V(n_block, smem_pipe_write, cute::true_type{} /*Seqlenk_mask*/); }
             // if (thread_idx == 0) { printf("Producer: main load, before load_K, index = %d\n", smem_pipe_write.index());}
@@ -862,10 +928,12 @@ struct CollectiveMainloopFwdSm90 {
             PipelineState smem_pipe_write_v = smem_pipe_write; // copy the state, write_v is always 1 step behind
             ++smem_pipe_write;
             if (should_load_KV) {
-                if constexpr (PagedKVNonTMA) {
-                    paged_kv_manager.template load_page_table<false /*Seqlenk_mask*/>(n_block);
+                if constexpr (SlicedGather) {
+                    kv_loader.template load_indices<false /*Seqlenk_mask*/>(n_block);
+                } else if constexpr (PagedKVNonTMA) {
+                    kv_loader.template load_page_table<false /*Seqlenk_mask*/>(n_block);
                 } else {
-                    paged_kv_manager.load_page_table_TMA(n_block);
+                    kv_loader.load_page_table_TMA(n_block);
                 }
                 if constexpr (Transpose_V) { load_V(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/); }
                 load_K(n_block, smem_pipe_write, cute::false_type{} /*Seqlenk_mask*/);
@@ -975,11 +1043,12 @@ struct CollectiveMainloopFwdSm90 {
         int const split_idx = get<3>(block_coord);
         int const bidh_kv = !PackGQA ? params.qhead_per_khead_divmod.divide(bidh) : bidh;
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
-            seqlen_info, m_block, bidb, split_idx, params.num_splits,
+            seqlen_info, m_block, bidb, bidh, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod);
+            params.qhead_per_khead_divmod,
+            params.ptr_kv_lengths, params.kv_lengths_batch_stride, params.kv_lengths_head_stride);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
-        if constexpr (Is_causal || Is_local || Varlen || Split) {
+        if constexpr (Is_causal || Is_local || Varlen || Split || SlicedGather) {
             if (n_block_max <= n_block_min) { return false; }
         }
 
@@ -1366,14 +1435,16 @@ struct CollectiveMainloopFwdSm90 {
         static_assert(is_rmem<FrgTensorO>::value, "O tensor must be rmem resident.");
         // can't use auto [m_block, ...] = block_coord since structured binding cannot be captured in lambda
         int const m_block = get<0>(block_coord);
+        int const bidh = get<1>(block_coord);
         int const bidb = get<2>(block_coord);
         int const split_idx = get<3>(block_coord);
         auto [n_block_min, n_block_max] = BlockMN_t::get_n_block_min_max(
-            seqlen_info, m_block, bidb, split_idx, params.num_splits,
+            seqlen_info, m_block, bidb, bidh, split_idx, params.num_splits,
             params.window_size_left, params.window_size_right, params.attention_chunk_divmod,
-            params.qhead_per_khead_divmod);
+            params.qhead_per_khead_divmod,
+            params.ptr_kv_lengths, params.kv_lengths_batch_stride, params.kv_lengths_head_stride);
         // It's possible to have n_block_max <= n_block_min. We don't want to load Q or change any barrier
-        if constexpr (Is_causal || Is_local || Varlen || Split) {
+        if constexpr (Is_causal || Is_local || Varlen || Split || SlicedGather) {
             if (n_block_max <= n_block_min) { return false; }
         }
 
@@ -1599,13 +1670,13 @@ struct CollectiveMainloopFwdSm90 {
         // This is used to index into the batch dimension of mK and mV
         int const bidb_kv_idx = !is_varlen_k && !params.ptr_pagetable ? bidb_kv : 0;
 
-        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumMmaThreads, Element, true /*KV_Same_Iter*/, 2 /*LoadsPerRow_LB*/>;
+        using PagedKVManager_t = PagedKVManager<get<1>(TileShape_MNK{}), get<2>(TileShape_MNK{}), get<1>(TileShape_MNK_PV{}), NumMmaThreads, Element, true /*KV_Same_Iter*/, 2 /*LoadsPerRow_LB*/, Is_sliced_>;
         PagedKVManager_t paged_kv_manager(
             params.ptr_pagetable, params.shape_pagetable, params.stride_pagetable,
             params.ptr_K, params.shape_K, params.stride_K,
             params.ptr_V, params.headdim_v, params.stride_V,
             params.page_size_divmod, params.blockN_per_page_size_divmod,
-            bidb_kv, bidh_kv, thread_idx, seqlen_k_new, offset_k, bidb_kv_idx
+            bidb_kv, bidh_kv, thread_idx, seqlen_k_new, offset_k, bidb_kv_idx, m_block
             // passing offset_k instead of leftpad_k will move the PageTable pointer to the right position
         );
 
